@@ -169,13 +169,17 @@ type App struct {
 	ctlConn     net.Conn // sender: link-control connection to the receiver (guarded by ctlMu)
 	ctlReader   *bufio.Reader
 	ctlOK       atomic.Bool // sender: the receiver answered the last link-control command
-	keyCh       chan volKey
-	keyOnce     sync.Once
+	keyCh       chan volKey // this bridge run's queue of taken volume keys (guarded by life)
 	holdMu      sync.Mutex
 	holdStop    chan struct{} // closes to release the local output mute hold (guarded by holdMu)
 	holdDone    chan struct{}
-	daemon      string       // "" = run the bridge locally (daemon mode); non-"" = proxy to that URL (window mode)
-	hc          *http.Client // window mode HTTP client
+	// life serializes bridge lifecycle transitions (start, stop, restart) and the
+	// output takeover decided from them. Workers never take it, so a transition may
+	// wait for them while holding it.
+	life          sync.Mutex
+	takeoverIssue string       // why the output takeover is not fully active (guarded by mu)
+	daemon        string       // "" = run the bridge locally (daemon mode); non-"" = proxy to that URL (window mode)
+	hc            *http.Client // window mode HTTP client
 }
 
 // NewApp creates the daemon-mode App that actually owns the bridge.
@@ -488,6 +492,7 @@ type Status struct {
 	LinkReachable   bool     `json:"linkReachable"` // ...and that peer answers link control
 	VolumeKeys      bool     `json:"volumeKeys"`
 	LinkMuted       bool     `json:"linkMuted"`
+	TakeoverIssue   string   `json:"takeoverIssue"` // why the output takeover is not fully active
 	MissingDeps     []string `json:"missingDeps"`
 	Note            string   `json:"note"`
 	Role            string   `json:"role"`            // resolved: "host" (listens) | "client" (dials)
@@ -515,6 +520,7 @@ func (a *App) GetStatus() Status {
 	note := a.note
 	muted := a.linkMuted
 	remotePct := a.remotePct
+	issue := a.takeoverIssue
 	a.mu.Unlock()
 
 	s := Status{
@@ -523,7 +529,7 @@ func (a *App) GetStatus() Status {
 		RecvBufKB: cfg.RecvBufKB, PlayoutMs: cfg.PlayoutMs, VolumePct: cfg.VolumePct,
 		PeerTimeoutMs: peerTimeoutUs(cfg) / 1000, AutoStart: cfg.AutoStart,
 		LinkVolume: receiveOnlyMacHost(cfg) || remoteLinkVolume(cfg), LinkRemote: remoteLinkVolume(cfg),
-		VolumeKeys: cfg.VolumeKeys, LinkMuted: muted,
+		VolumeKeys: cfg.VolumeKeys, LinkMuted: muted, TakeoverIssue: issue,
 		MissingDeps: checkDeps(cfg), Note: note,
 	}
 	if s.LinkRemote {
@@ -815,6 +821,12 @@ func rolesForDirection(dir string, host bool) []role {
 
 // Start launches the bridge per current config (idempotent).
 func (a *App) Start() string {
+	a.life.Lock()
+	defer a.life.Unlock()
+	return a.startLocked()
+}
+
+func (a *App) startLocked() string {
 	a.mu.Lock()
 	if a.active {
 		a.mu.Unlock()
@@ -850,30 +862,42 @@ func (a *App) Start() string {
 		a.wg.Add(1)
 		go a.serveLinkControl(ctx, linkCtlAddr())
 	}
+	a.keyCh = nil
 	if remoteLinkVolume(cfg) {
-		a.wg.Add(1)
+		a.keyCh = make(chan volKey, 16)
+		a.wg.Add(2)
 		go a.pollLinkVolume(ctx, cfg.PeerIP)
+		go a.forwardVolumeKeys(ctx, cfg.PeerIP, a.keyCh)
 	}
 	a.mu.Lock()
 	a.note = "running"
 	a.mu.Unlock()
-	a.syncVolumeKeys()
+	a.reconcileTakeoverLocked()
 	return "Started (" + cfg.Direction + ")"
 }
 
-// Stop tears down all child processes.
+// Stop tears down all child processes and workers of the running bridge.
 func (a *App) Stop() string {
+	a.life.Lock()
+	defer a.life.Unlock()
+	return a.stopLocked()
+}
+
+func (a *App) stopLocked() string {
 	a.mu.Lock()
 	c := a.cancel
 	a.cancel = nil
 	a.active = false
 	a.note = "stopped"
 	a.mu.Unlock()
-	a.syncVolumeKeys()
+	a.reconcileTakeoverLocked() // give the keys and speakers back before anything else
 	if c != nil {
 		c()
 	}
 	a.wg.Wait()
+	a.keyCh = nil
+	a.closeLinkControl()
+	a.flushConfigSave()
 	return "Stopped"
 }
 
@@ -963,6 +987,7 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 		defer a.setLinkIn(nil)
 		defer stdin.Close()
 		a.setLinkIn(stdin)
+		a.publishGain() // covers any change made while this player was launching
 	}
 	if err := a.openChildLog(logPath); err != nil {
 		return fmt.Errorf("open child log: %w", err)
@@ -1027,7 +1052,7 @@ func (a *App) supervise(ctx context.Context, r role, cfg Config) {
 		d, _ := os.UserConfigDir()
 		lp := filepath.Join(d, "hearken", "hearken.log")
 		started := time.Now()
-		err := a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP, r == roleHostPlayServe && receiveOnlyMacHost(cfg))
+		err := a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP, takesLiveGain(r, cfg))
 		logf("supervise role=%s generation=%d exited after %v err=%v", r.label(), generation, time.Since(started).Round(time.Millisecond), err)
 		if ctx.Err() != nil {
 			return
@@ -1092,7 +1117,7 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 					addr = "0.0.0.0"
 				}
 				a.mu.Lock()
-				gain := playGain(cfg, a.linkMuted)
+				gain := playGain(a.cfg, a.linkMuted) // current, not the config captured at Start
 				a.mu.Unlock()
 				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), addr,
 					strconv.Itoa(talkPort), strconv.Itoa(peerTimeoutUs(cfg)/1000), gain)
@@ -1301,7 +1326,7 @@ func (a *App) SetVolume(pct int) string {
 	switch {
 	case remoteLinkVolume(cfg):
 		if _, _, err := a.linkCommand(cfg.PeerIP, cmd); err != nil {
-			return "The " + peerName() + " is not answering; link volume unchanged."
+			return "Could not confirm the link volume change: the " + peerName() + " did not answer."
 		}
 		return fmt.Sprintf("Link volume %d%%", pct)
 	case receiveOnlyMacHost(cfg):
@@ -1345,13 +1370,15 @@ func (a *App) Toggle() string {
 		json.Unmarshal(a.rpc("Toggle"), &r)
 		return r
 	}
+	a.life.Lock()
+	defer a.life.Unlock()
 	a.mu.Lock()
 	on := a.active
 	a.mu.Unlock()
 	if on {
-		return a.Stop()
+		return a.stopLocked()
 	}
-	return a.Start()
+	return a.startLocked()
 }
 
 // MarkGlitch records the owner's audible observation on the supervisor's common
@@ -1375,12 +1402,14 @@ func (a *App) MarkGlitch() string {
 }
 
 func (a *App) restart() string {
+	a.life.Lock()
+	defer a.life.Unlock()
 	a.mu.Lock()
 	wasActive := a.active
 	a.mu.Unlock()
 	if wasActive {
-		a.Stop()
-		return a.Start()
+		a.stopLocked()
+		return a.startLocked()
 	}
 	return "saved"
 }

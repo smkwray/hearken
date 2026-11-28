@@ -6,7 +6,7 @@
 
 hearken plays the system audio of one computer on another in real time, in either direction or both at once. It works between a Mac host and a Windows client; Mac-to-Mac and Windows-to-Windows are not implemented. It runs as a menubar or tray app built with Go and [Wails](https://wails.io).
 
-hearken has no authentication or encryption. It sends raw PCM audio over plain TCP on ports 45000 and 45001, and the Mac host listens on all network interfaces, so anyone who can reach those ports can hear the stream or send audio into it. Use it only over [Tailscale](https://tailscale.com) or a LAN you trust, and never expose the ports to the internet. The only bind option is `HEARKEN_PLAY_BIND_IP`, described under [Networking](#networking).
+hearken has no authentication or encryption. It sends raw PCM audio over plain TCP on ports 45000 and 45001, and the Mac host listens on all network interfaces, so anyone who can reach those ports can hear the stream or send audio into it. A Mac that only receives also accepts link-volume commands on port 45002 from anyone who can reach it. Use it only over [Tailscale](https://tailscale.com) or a LAN you trust, and never expose the ports to the internet. The only bind option is `HEARKEN_PLAY_BIND_IP`, described under [Networking](#networking).
 
 ## Install
 
@@ -40,7 +40,7 @@ The prebuilt apps on the [Releases](https://github.com/smkwray/hearken/releases)
 
 When the Mac sends audio, hearken switches its output to a multi-output device named Bridge Out, which plays through your current output and feeds BlackHole for capture. Windows audio plays on the Mac's selected output with **Client→Host**, and on its built-in headphones or speakers with **Both**. Windows playback follows the default output device, including Bluetooth headphones that connect later.
 
-With **Client→Host**, the Mac's slider is the **Link volume**: how loud the Windows audio plays on the Mac. It changes at once, without restarting the stream. The Windows window shows and sets the same value. While the bridge runs, the Windows machine keeps its own speakers muted, so its audio plays only on the Mac, and its volume keys step the link volume (mute toggles it) instead of the Windows volume. The Windows mute comes back off when the bridge stops, if it was off before. While the Mac is not answering, the keys do nothing. The Mac's own keys still set its output volume. Both tray menus show the current link volume. To keep the Windows speakers and volume keys to themselves, turn off "While streaming, mute this PC and use its volume keys for the link". Link control uses TCP port 45002 on the Mac, on the same address as port 45001.
+With **Client→Host**, the Mac's slider is the **Link volume**: how loud the Windows audio plays on the Mac. It changes at once, without restarting the stream. The Windows window shows and sets the same value. While the bridge runs, the Windows machine keeps its own speakers muted, so its audio plays only on the Mac, and its volume keys step the link volume (mute toggles it) instead of the Windows volume. When the bridge stops, or when you turn that setting off, the Windows keys and mute go back to how they were, so headphones plugged into the Windows machine work as usual. While the Mac is not answering, the keys do nothing. Endpoint mute may not silence an app that plays in exclusive mode. The Mac's own keys still set its output volume. Both tray menus show the current link volume. To keep the Windows speakers and volume keys to themselves, turn off "While streaming, mute this PC and use its volume keys for the link". Link control uses TCP port 45002 on the Mac, on the same address as port 45001.
 
 For **Client→Host** on a Mac, quit hearken, edit `playoutMs` in
 `~/Library/Application Support/hearken/config.json`, and reopen hearken.
@@ -48,7 +48,7 @@ It defaults to 140 ms and accepts 50–240 ms. A higher value tolerates more jit
 
 ## Networking
 
-Port 45000 carries the host's audio and port 45001 carries the client's, as 48 kHz 16-bit stereo. Over Tailscale, use the host's `100.x` address. On a plain LAN, use its LAN address and allow both ports through the Mac's firewall.
+Port 45000 carries the host's audio and port 45001 carries the client's, as 48 kHz 16-bit stereo. Over Tailscale, use the host's `100.x` address. On a plain LAN, use its LAN address and allow both ports, and 45002 for **Client→Host**, through the Mac's firewall.
 
 When a Mac host only receives audio (**Client→Host**), setting `HEARKEN_PLAY_BIND_IP` to one of its IPv4 addresses, such as its Tailscale address, makes ports 45001 and 45002 listen only there. Add it under `EnvironmentVariables` in `~/Library/LaunchAgents/com.hearken.daemon.plist`; the install script rewrites that file when run again. In the other directions both ports listen on all interfaces.
 

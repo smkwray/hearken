@@ -20,6 +20,18 @@ final class AtomicCounter {
     func store(_ value: Int) {
         while !OSAtomicCompareAndSwap64Barrier(Int64(load()), Int64(value), storage) {}
     }
+    // Raise to value with one attempt, so the render thread never loops; a lost
+    // race with take() only drops one callback from a telemetry peak.
+    func raise(_ value: Int) {
+        let current = load()
+        if value > current { _ = OSAtomicCompareAndSwap64Barrier(Int64(current), Int64(value), storage) }
+    }
+    func take() -> Int {
+        while true {
+            let current = load()
+            if OSAtomicCompareAndSwap64Barrier(Int64(current), 0, storage) { return current }
+        }
+    }
 }
 
 func finish(_ message: String, status: Int32 = 1) -> Never {
@@ -141,6 +153,7 @@ let playout = Playout(targetMs: targetMs)
 let liveGain = AtomicCounter() // link gain × 1e6, set from stdin
 liveGain.store(Int((gain * 1_000_000).rounded()))
 var renderGain = gain // owned by the render thread
+let outPeak = AtomicCounter() // highest output sample × 1e6 since the last report
 Thread.detachNewThread {
     while let line = readLine() {
         if line.hasPrefix("gain "), let g = Float(line.dropFirst(5)), (0...1).contains(g) {
@@ -172,6 +185,9 @@ let source = AVAudioSourceNode(format: format) { _, _, count, output in
         }
     }
     renderGain = target
+    var peak: Float = 0
+    for i in 0..<Int(count) { peak = max(peak, abs(left[i]), abs(right[i])) }
+    outPeak.raise(Int(peak * 1_000_000))
     return noErr
 }
 engine.attach(source)
@@ -201,6 +217,8 @@ else { finish("read timeout: \(String(cString: strerror(errno)))") }
 // run here. The audio callback only reads from the bounded PCM queue.
 let frames = 960
 var samples = [Int16](repeating: 0, count: frames * 2)
+let reportMs = Int(ProcessInfo.processInfo.environment["BRIDGE_REPORT_MS"] ?? "") ?? 5000
+guard (100...60000).contains(reportMs) else { finish("BRIDGE_REPORT_MS must be between 100 and 60000") }
 var nextReport = DispatchTime.now().uptimeNanoseconds
 var maxGapMs = 0
 func report() {
@@ -211,7 +229,8 @@ func report() {
         + "render_frames=\(playout.rendered.load()) "
         + "underruns=\(playout.underruns.load()) "
         + "active_underruns=\(playout.activeUnderruns.load()) "
-        + "max_read_wait_ms=\(maxGapMs)\n").utf8))
+        + "max_read_wait_ms=\(maxGapMs) "
+        + "out_peak_ppm=\(outPeak.take())\n").utf8))
     maxGapMs = 0
 }
 
@@ -239,7 +258,7 @@ while true {
     }
     if now >= nextReport {
         report()
-        nextReport = now + 5_000_000_000
+        nextReport = now + UInt64(reportMs) * 1_000_000
     }
     if let reason = end {
         if reason == "peer closed" {

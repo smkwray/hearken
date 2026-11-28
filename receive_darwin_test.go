@@ -67,3 +67,32 @@ func TestReceiveOnlyHostUsesDefaultOutputHelper(t *testing.T) {
 		t.Fatal("duplex playback must avoid the capture aggregate")
 	}
 }
+
+// The receive-only player owns the link volume: supervision must give it the live
+// gain channel, and a player launched mid-run must start at the current volume,
+// not the volume captured when the bridge started.
+func TestReceiverPlayerStartsAtCurrentLinkVolume(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	app := NewApp()
+	stale := defaultConfig()
+	stale.Role, stale.Direction, stale.VolumePct = "host", "clientToHost", 35
+	if !takesLiveGain(roleHostPlayServe, stale) {
+		t.Fatal("the receive-only player is not given the live gain channel")
+	}
+	both := stale
+	both.Direction = "both"
+	if takesLiveGain(roleHostPlayServe, both) {
+		t.Fatal("the ffmpeg player (Both) would be given gain lines on its stdin")
+	}
+	app.cfg = stale
+	app.cfg.VolumePct = 80
+	cmd, _ := app.buildCmd(context.Background(), roleHostPlayServe, stale)
+	if cmd == nil || cmd.Args[len(cmd.Args)-1] != "0.800" {
+		t.Fatalf("player launched with %v, want gain 0.800", cmd)
+	}
+	app.linkMuted = true
+	cmd, _ = app.buildCmd(context.Background(), roleHostPlayServe, stale)
+	if cmd.Args[len(cmd.Args)-1] != "0.000" {
+		t.Fatalf("muted link launched the player at %s", cmd.Args[len(cmd.Args)-1])
+	}
+}

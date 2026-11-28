@@ -93,6 +93,9 @@ async function refresh() {
   if (s.missingDeps && s.missingDeps.length) {
     $('deps').hidden = false;
     $('deps').textContent = '⚠ Missing: ' + s.missingDeps.join(', ') + ' — run the installer for this machine.';
+  } else if (s.takeoverIssue) {
+    $('deps').hidden = false;
+    $('deps').textContent = '⚠ Output takeover incomplete: ' + s.takeoverIssue + '.';
   } else $('deps').hidden = true;
 
   // power

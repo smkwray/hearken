@@ -55,10 +55,10 @@ type winMsg struct {
 }
 
 var (
-	keyFilter atomic.Pointer[func(volKey, bool) bool]
-	hookMu    sync.Mutex
-	hookTID   uintptr
-	hookDone  chan struct{}
+	hookFilter atomic.Pointer[func(volKey, bool) bool]
+	hookMu     sync.Mutex
+	hookTID    uintptr
+	hookDone   chan struct{}
 )
 
 var hookProc = syscall.NewCallback(func(code int, wParam, lParam uintptr) uintptr {
@@ -75,7 +75,7 @@ var hookProc = syscall.NewCallback(func(code int, wParam, lParam uintptr) uintpt
 		default:
 			ok = false
 		}
-		if f := keyFilter.Load(); ok && f != nil {
+		if f := hookFilter.Load(); ok && f != nil {
 			down := wParam == wmKeyDown || wParam == wmSysKeyDown
 			if (down || wParam == wmKeyUp || wParam == wmSysKeyUp) && (*f)(k, down) {
 				return 1
@@ -90,16 +90,20 @@ func setVolumeKeyHook(on bool, filter func(volKey, bool) bool) error {
 	hookMu.Lock()
 	defer hookMu.Unlock()
 	if !on {
-		keyFilter.Store(nil)
+		hookFilter.Store(nil)
 		if hookDone != nil {
-			procPostThreadMessage.Call(hookTID, wmQuit, 0, 0)
-			<-hookDone
+			// With the filter cleared the hook already passes every key on.
+			if r, _, err := procPostThreadMessage.Call(hookTID, wmQuit, 0, 0); r == 0 {
+				logf("event=volume_keys_stop_failed error=%v", err) // don't wait on a thread that cannot hear us
+			} else {
+				<-hookDone
+			}
 			hookDone = nil
 			logf("event=volume_keys state=off")
 		}
 		return nil
 	}
-	keyFilter.Store(&filter)
+	hookFilter.Store(&filter)
 	if hookDone != nil {
 		return nil
 	}
@@ -128,7 +132,7 @@ func setVolumeKeyHook(on bool, filter func(volKey, bool) bool) error {
 	}()
 	if err := <-started; err != nil {
 		<-done
-		keyFilter.Store(nil)
+		hookFilter.Store(nil)
 		return err
 	}
 	hookDone = done
@@ -170,7 +174,11 @@ const (
 	vtEndpointGetMute = 15
 )
 
-// comCall invokes vtable slot idx of a COM object.
+// comCall invokes vtable slot idx of a COM object. Callers pass out-parameters
+// as uintptr(unsafe.Pointer(p)); uintptrescapes keeps those objects on the heap
+// and alive for the whole call, which a plain uintptr does not.
+//
+//go:uintptrescapes
 func comCall(obj unsafe.Pointer, idx int, args ...uintptr) uintptr {
 	vtbl := *(*unsafe.Pointer)(obj)
 	fn := *(*uintptr)(unsafe.Add(vtbl, idx*int(unsafe.Sizeof(uintptr(0)))))

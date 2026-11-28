@@ -160,13 +160,17 @@ func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
 	if _, _, err := tx.linkCommand("127.0.0.1", "louder please"); err == nil {
 		t.Fatal("an unknown command was accepted")
 	}
+	if rx.cfg.VolumePct != 0 || rx.linkMuted || sink.last() != "gain 0.000" {
+		t.Fatalf("an unknown command changed the receiver: %d %t %q", rx.cfg.VolumePct, rx.linkMuted, sink.last())
+	}
 
 	// The receiver persists the volume, so it survives its own restart.
+	tx.linkCommand("127.0.0.1", "set 45")
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var saved Config
 		b, err := os.ReadFile(configPath())
-		if err == nil && json.Unmarshal(b, &saved) == nil && saved.VolumePct == 0 {
+		if err == nil && json.Unmarshal(b, &saved) == nil && saved.VolumePct == 45 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -177,36 +181,112 @@ func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
 }
 
 // While the takeover is on, no volume key may reach the OS, even when the
-// receiver is not answering: on Windows a volume key unmutes the speakers, which
-// is exactly the audio this setting exists to keep off them.
+// receiver is not answering or the queue is full: on Windows a volume key
+// unmutes the speakers, which is exactly the audio this setting keeps off them.
+// The filter runs on the OS hook thread, so it must never block.
 func TestTakenKeysNeverReachTheOS(t *testing.T) {
-	isolateConfig(t)
-	_, _, stopRx := startReceiver(t, 35)
-	tx := NewApp()
-	tx.keyCh = make(chan volKey, 4)
-	if !tx.volumeKeyFilter(keyVolUp, true) {
-		t.Fatal("key passed to the OS before the receiver answered")
+	keys := make(chan volKey, 2)
+	f := keyFilter(keys)
+	done := make(chan bool)
+	go func() {
+		ok := true
+		for _, k := range []volKey{keyVolUp, keyVolDown, keyVolMute, keyVolUp} { // one more than fits
+			ok = f(k, true) && f(k, false) && ok
+		}
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("a volume key was passed to the OS")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the hook filter blocked on a full queue")
 	}
-	if _, _, err := tx.linkCommand("127.0.0.1", "get"); err != nil {
+	if len(keys) != 2 || <-keys != keyVolUp || <-keys != keyVolDown {
+		t.Fatal("presses were not queued in order (key up must not be queued)")
+	}
+}
+
+// A change whose reply is lost must not be applied twice: resending "mute" would
+// unmute, resending a step would double it. Reads may still reconnect.
+func TestLinkCommandDoesNotReplayMutation(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !tx.volumeKeyFilter(keyVolDown, false) {
-		t.Fatal("key up passed to the OS")
+	defer ln.Close()
+	old := linkCtlPort
+	linkCtlPort = ln.Addr().(*net.TCPAddr).Port
+	defer func() { linkCtlPort = old }()
+	var mu sync.Mutex
+	pct, muted, applied, dropNext := 35, false, 0, true
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					mu.Lock()
+					switch f := strings.Fields(line); f[0] {
+					case "mute":
+						muted, applied = !muted, applied+1
+					case "step":
+						var n int
+						fmt.Sscan(f[1], &n)
+						pct, applied = pct+n, applied+1
+					}
+					drop := dropNext && f0(line) != "get"
+					if drop {
+						dropNext = false
+					}
+					reply := volLine(pct, muted)
+					mu.Unlock()
+					if drop {
+						return // applied, but the reply is lost
+					}
+					c.Write([]byte(reply))
+				}
+			}(c)
+		}
+	}()
+	tx := &App{}
+	for _, cmd := range []string{"mute", "step 5"} {
+		mu.Lock()
+		applied, dropNext = 0, true
+		mu.Unlock()
+		_, _, err := tx.linkCommand("127.0.0.1", cmd)
+		if err == nil {
+			t.Fatalf("%s: a lost reply was reported as confirmed", cmd)
+		}
+		mu.Lock()
+		n := applied
+		mu.Unlock()
+		if n != 1 {
+			t.Fatalf("%s applied %d times", cmd, n)
+		}
 	}
-	stopRx() // its sockets close asynchronously
-	waitFor(t, "receiver kept answering after it stopped", func() bool {
-		_, _, err := tx.linkCommand("127.0.0.1", "get")
-		return err != nil
-	})
-	if tx.ctlOK.Load() {
-		t.Fatal("sender still believes the receiver answers")
+	if !muted || pct != 40 || !tx.linkMuted || tx.remotePct != 40 {
+		t.Fatalf("receiver %d/%t, sender view %d/%t; want 40/true on both", pct, muted, tx.remotePct, tx.linkMuted)
 	}
-	if !tx.volumeKeyFilter(keyVolMute, true) {
-		t.Fatal("key passed to the OS after the receiver stopped answering")
+	if !tx.ctlOK.Load() {
+		t.Fatal("the read-only refresh did not reconnect")
 	}
-	if len(tx.keyCh) != 2 {
-		t.Fatalf("queued %d presses, want 2 (key up is swallowed, not applied)", len(tx.keyCh))
+}
+
+func f0(line string) string {
+	if f := strings.Fields(line); len(f) > 0 {
+		return f[0]
 	}
+	return ""
 }
 
 type fakeOutput struct {
@@ -248,13 +328,14 @@ func TestMuteHoldSilencesEveryDefaultOutputAndRestores(t *testing.T) {
 		t.Fatal("a new default output was left playing")
 	}
 	out.fail = true
-	h.step() // no device: nothing recorded, nothing changed
+	h.step()                     // no device: nothing recorded, nothing changed
+	out.muted["headset"] = false // unmuted elsewhere just before the stream stops
 	h.release()
 	if out.muted["speakers"] || out.muted["dock"] {
 		t.Fatalf("release did not restore unmuted devices: %v", out.muted)
 	}
 	if !out.muted["headset"] {
-		t.Fatal("release unmuted a device that was muted before the stream")
+		t.Fatal("release left unmuted a device that was muted before the stream")
 	}
 }
 
@@ -262,8 +343,15 @@ func TestChildHelperProcess(t *testing.T) {
 	if os.Getenv("HEARKEN_TEST_LINK_CHILD") != "1" {
 		return
 	}
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	fmt.Fprintln(os.Stderr, "received "+strings.TrimSpace(line))
+	got := make(chan string, 1)
+	go func() { line, _ := bufio.NewReader(os.Stdin).ReadString('\n'); got <- line }()
+	select {
+	case line := <-got:
+		fmt.Fprintln(os.Stderr, "received "+strings.TrimSpace(line))
+	case <-time.After(3 * time.Second):
+		fmt.Fprintln(os.Stderr, "received nothing")
+		os.Exit(0) // the stdin reader would keep the process alive
+	}
 }
 
 func runLinkChild(t *testing.T, a *App, r role, liveGain bool, during func()) string {
@@ -292,22 +380,170 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// The production supervisor path must give the player a live gain channel.
-func TestSupervisedPlayerReceivesLiveGain(t *testing.T) {
-	rx := &App{bridgeStart: time.Now()}
-	log := runLinkChild(t, rx, roleHostPlayServe, true, func() {
-		waitFor(t, "player stdin never attached", func() bool {
-			rx.linkMu.Lock()
-			defer rx.linkMu.Unlock()
-			return rx.linkIn != nil
-		})
-		rx.pushLinkGain("0.250")
-	})
-	if !strings.Contains(log, `msg="received gain 0.250"`) {
-		t.Fatalf("player did not receive the gain:\n%s", log)
+// A player that restarts (reconnect, output change) must play the current link
+// volume, not the one the bridge started with, without waiting for another key.
+func TestLinkGainSurvivesPlayerRestart(t *testing.T) {
+	isolateConfig(t)
+	rx := &App{bridgeStart: time.Now(), cfg: defaultConfig()}
+	rx.cfg.VolumePct = 0
+	attachOnly := func() {}
+	for _, step := range []struct{ change, want string }{
+		{"", "0.000"},
+		{"set 80", "0.800"}, // changed while no player was attached
+		{"mute", "0.000"},
+		{"step 5", "0.850"},
+	} {
+		if step.change != "" {
+			rx.adjustLink(step.change)
+		}
+		log := runLinkChild(t, rx, roleHostPlayServe, true, attachOnly)
+		if !strings.Contains(log, `msg="received gain `+step.want+`"`) {
+			t.Fatalf("after %q the restarted player did not start at %s:\n%s", step.change, step.want, log)
+		}
 	}
 	if rx.linkIn != nil {
 		t.Fatal("gain channel outlived the player")
 	}
+}
 
+// Concurrent changes (several control connections, the receiver's own slider)
+// must leave the player at the volume that is reported, never an older one.
+func TestLinkGainConcurrentUpdates(t *testing.T) {
+	isolateConfig(t)
+	rx := &App{cfg: defaultConfig()}
+	sink := &lineSink{}
+	rx.setLinkIn(sink)
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			rx.adjustLink(fmt.Sprintf("set %d", n))
+		}(i)
+	}
+	wg.Wait()
+	rx.flushConfigSave()
+	if want := strings.TrimSuffix(gainLine(playGain(rx.cfg, rx.linkMuted)), "\n"); sink.last() != want {
+		t.Fatalf("player left at %q while the reported volume is %d", sink.last(), rx.cfg.VolumePct)
+	}
+}
+
+type fakeHook struct {
+	mu      sync.Mutex
+	on      bool
+	enabled chan struct{} // closed when an enabling call reaches the hook
+	release chan struct{} // an enabling call waits on this
+}
+
+func (h *fakeHook) install(on bool, _ func(volKey, bool) bool) error {
+	if on && h.enabled != nil {
+		close(h.enabled)
+		h.enabled = nil
+		<-h.release
+	}
+	h.mu.Lock()
+	h.on = on
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *fakeHook) isOn() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.on }
+
+func withSeams(t *testing.T, hook func(bool, func(volKey, bool) bool) error, out func() (localOutput, func(), error)) {
+	t.Helper()
+	oldHook, oldOut := installKeyHook, openOutput
+	installKeyHook, openOutput = hook, out
+	t.Cleanup(func() { installKeyHook, openOutput = oldHook, oldOut })
+}
+
+func (a *App) issue() string { a.mu.Lock(); defer a.mu.Unlock(); return a.takeoverIssue }
+
+func streamingClient(t *testing.T) *App {
+	isolateConfig(t)
+	a := NewApp()
+	a.cfg.Role, a.cfg.Direction, a.cfg.PeerIP, a.cfg.VolumeKeys = "client", "clientToHost", "127.0.0.1", true
+	a.active = true
+	a.keyCh = make(chan volKey, 16)
+	return a
+}
+
+// A takeover being switched on while the bridge stops must not survive the stop:
+// that would leave the speakers muted and the keys swallowed with nothing running.
+func TestTakeoverLifecycle(t *testing.T) {
+	hook := &fakeHook{enabled: make(chan struct{}), release: make(chan struct{})}
+	out := &fakeOutput{def: "speakers", muted: map[string]bool{"speakers": false}}
+	withSeams(t, hook.install, func() (localOutput, func(), error) { return out, func() {}, nil })
+	a := streamingClient(t)
+	a.cfg.VolumeKeys = false
+
+	enabled := hook.enabled
+	go a.SetVolumeKeys(true) // pauses inside the enabling call
+	<-enabled
+	stopped := make(chan struct{})
+	go func() { a.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop finished while an enabling call was still in progress")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(hook.release)
+	<-stopped
+	if hook.isOn() || a.holdStop != nil {
+		t.Fatalf("takeover outlived Stop: hook=%t hold=%t", hook.isOn(), a.holdStop != nil)
+	}
+	if out.muted["speakers"] {
+		t.Fatal("Stop did not give the speakers back")
+	}
+}
+
+// If the speakers cannot be muted the problem must be reported, not hidden, and
+// a later attempt must be able to take over once it works.
+func TestMuteHoldFailureRecovery(t *testing.T) {
+	hook := &fakeHook{}
+	out := &fakeOutput{def: "speakers", muted: map[string]bool{"speakers": false}}
+	broken := true
+	withSeams(t, hook.install, func() (localOutput, func(), error) {
+		if broken {
+			return nil, nil, fmt.Errorf("audio service unavailable")
+		}
+		return out, func() {}, nil
+	})
+	a := streamingClient(t)
+	a.SetVolumeKeys(true)
+	if a.issue() == "" || a.holdStop != nil {
+		t.Fatalf("failure not reported (issue %q, hold running %t)", a.issue(), a.holdStop != nil)
+	}
+	if !hook.isOn() {
+		t.Fatal("keys were not taken although only the mute failed")
+	}
+	broken = false
+	a.SetVolumeKeys(true)
+	if a.issue() != "" || a.holdStop == nil || !out.muted["speakers"] {
+		t.Fatalf("takeover did not recover: issue %q", a.issue())
+	}
+	a.Stop()
+	if out.muted["speakers"] || hook.isOn() {
+		t.Fatal("Stop did not release a recovered takeover")
+	}
+}
+
+// Turning the setting off while the bridge keeps streaming must hand the machine
+// straight back: its keys reach the OS again and its speakers return to their
+// state before the takeover, so headphones plugged into it can be used.
+func TestTakeoverOffWhileStreamingGivesOutputBack(t *testing.T) {
+	hook := &fakeHook{}
+	out := &fakeOutput{def: "speakers", muted: map[string]bool{"speakers": false}}
+	withSeams(t, hook.install, func() (localOutput, func(), error) { return out, func() {}, nil })
+	a := streamingClient(t)
+	a.SetVolumeKeys(true)
+	if !hook.isOn() || !out.muted["speakers"] {
+		t.Fatal("takeover did not start")
+	}
+	a.SetVolumeKeys(false)
+	if hook.isOn() || out.muted["speakers"] || a.holdStop != nil {
+		t.Fatalf("output not handed back: hook=%t muted=%t", hook.isOn(), out.muted["speakers"])
+	}
+	if !a.active {
+		t.Fatal("turning the setting off stopped the bridge")
+	}
 }

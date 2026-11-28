@@ -28,6 +28,12 @@ import (
 
 var linkCtlPort = 45002 // a var so tests can use a free port
 
+// OS seams, replaced in tests.
+var (
+	installKeyHook = setVolumeKeyHook
+	openOutput     = openLocalOutput
+)
+
 type volKey int
 
 const (
@@ -47,6 +53,10 @@ func sendOnly(cfg Config) bool {
 // remoteLinkVolume reports whether this device's volume control is the link
 // volume held by the host it sends to.
 func remoteLinkVolume(cfg Config) bool { return !isHost(cfg) && sendOnly(cfg) }
+
+// takesLiveGain reports whether a role's child is the player that owns the link
+// volume, and so is given the live gain channel.
+func takesLiveGain(r role, cfg Config) bool { return r == roleHostPlayServe && receiveOnlyMacHost(cfg) }
 
 // playGain renders the receiver's link gain for the player (0.000–1.000).
 func playGain(cfg Config, muted bool) string {
@@ -87,14 +97,19 @@ func (a *App) setLinkIn(w io.Writer) {
 	a.linkMu.Unlock()
 }
 
-// pushLinkGain sends a gain to the running player, if any. The player ramps to
-// it across one render callback, so there is no restart and no click.
-func (a *App) pushLinkGain(gain string) {
+// publishGain writes the receiver's current link gain to the running player, if
+// any. The state is read after taking linkMu, so whichever publisher writes last
+// writes the newest state, and concurrent changes cannot land out of order. The
+// player ramps to it across one render callback: no restart, no click.
+func (a *App) publishGain() {
 	a.linkMu.Lock()
 	defer a.linkMu.Unlock()
 	if a.linkIn == nil {
 		return
 	}
+	a.mu.Lock()
+	gain := playGain(a.cfg, a.linkMuted)
+	a.mu.Unlock()
 	if _, err := io.WriteString(a.linkIn, gainLine(gain)); err != nil {
 		logf("event=link_gain_write_failed error=%v", err)
 	}
@@ -106,10 +121,10 @@ func (a *App) adjustLink(cmd string) (pct int, muted bool, ok bool) {
 	f := strings.Fields(cmd)
 	a.mu.Lock()
 	pct, muted = a.cfg.VolumePct, a.linkMuted
-	changed := true
 	switch {
 	case len(f) == 1 && f[0] == "get":
-		changed = false
+		a.mu.Unlock()
+		return pct, muted, true
 	case len(f) == 1 && f[0] == "mute":
 		muted = !muted
 	case len(f) == 2 && (f[0] == "step" || f[0] == "set"):
@@ -127,13 +142,10 @@ func (a *App) adjustLink(cmd string) (pct int, muted bool, ok bool) {
 		return pct, muted, false
 	}
 	a.cfg.VolumePct, a.linkMuted = pct, muted
-	cfg := a.cfg
 	a.mu.Unlock()
-	if changed {
-		a.pushLinkGain(playGain(cfg, muted))
-		a.saveConfigSoon()
-		logf("event=link_volume cmd=%q pct=%d muted=%t", cmd, pct, muted)
-	}
+	a.publishGain()
+	a.saveConfigSoon()
+	logf("event=link_volume cmd=%q pct=%d muted=%t", cmd, pct, muted)
 	return pct, muted, true
 }
 
@@ -151,8 +163,22 @@ func (a *App) saveConfigSoon() {
 	})
 }
 
-// linkCtlAddr is where the receiver serves link control: the same address its
-// player binds, so it is reachable exactly where the audio is.
+// flushConfigSave writes a pending coalesced save now, so a stop or quit right
+// after a volume change keeps it.
+func (a *App) flushConfigSave() {
+	a.linkMu.Lock()
+	pending := a.saveTimer != nil && a.saveTimer.Stop()
+	a.saveTimer = nil
+	a.linkMu.Unlock()
+	if pending {
+		a.mu.Lock()
+		a.saveConfig()
+		a.mu.Unlock()
+	}
+}
+
+// linkCtlAddr is where the receiver serves link control: the same IPv4 address
+// its player binds.
 func linkCtlAddr() string {
 	ip := os.Getenv("HEARKEN_PLAY_BIND_IP")
 	if ip == "" {
@@ -162,11 +188,12 @@ func linkCtlAddr() string {
 }
 
 // serveLinkControl answers link-control commands until ctx ends, retrying the
-// bind while the port is taken.
+// bind while the port is taken. Connection handlers belong to the same bridge
+// run, so stopping the bridge waits for them.
 func (a *App) serveLinkControl(ctx context.Context, addr string) {
 	defer a.wg.Done()
 	for ctx.Err() == nil {
-		ln, err := net.Listen("tcp", addr)
+		ln, err := net.Listen("tcp4", addr) // IPv4 only, like the player's socket
 		if err != nil {
 			logf("event=link_control_unavailable addr=%s error=%v", addr, err)
 			select {
@@ -177,18 +204,22 @@ func (a *App) serveLinkControl(ctx context.Context, addr string) {
 			}
 		}
 		logf("event=link_control_listening addr=%s", addr)
-		go func() { <-ctx.Done(); ln.Close() }()
+		stop := context.AfterFunc(ctx, func() { ln.Close() })
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				break
 			}
+			a.wg.Add(1)
 			go a.linkControlConn(ctx, c)
 		}
+		stop()
+		ln.Close()
 	}
 }
 
 func (a *App) linkControlConn(ctx context.Context, c net.Conn) {
+	defer a.wg.Done()
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
@@ -196,7 +227,7 @@ func (a *App) linkControlConn(ctx context.Context, c net.Conn) {
 	for {
 		c.SetReadDeadline(time.Now().Add(30 * time.Second)) // the sender polls every few seconds
 		line, err := r.ReadString('\n')
-		if err != nil {
+		if err != nil || ctx.Err() != nil { // a stopped bridge applies nothing still buffered
 			return
 		}
 		reply := "err\n"
@@ -212,42 +243,59 @@ func (a *App) linkControlConn(ctx context.Context, c net.Conn) {
 
 // ---- sender: controls the receiver's volume ---------------------------------
 
-// linkCommand sends one command to the receiver and records the volume it
-// reports. One reconnect covers a connection the receiver has since dropped.
-func (a *App) linkCommand(peer, cmd string) (pct int, muted bool, err error) {
-	a.ctlMu.Lock()
-	defer a.ctlMu.Unlock()
-	for attempt := 0; attempt < 2; attempt++ {
-		if a.ctlConn == nil {
-			c, derr := net.DialTimeout("tcp", net.JoinHostPort(peer, strconv.Itoa(linkCtlPort)), 1500*time.Millisecond)
-			if derr != nil {
-				err = derr
-				break
-			}
-			a.ctlConn, a.ctlReader = c, bufio.NewReader(c)
+// linkExchange sends one command on the control connection, dialing if needed.
+// sent reports whether any of the command may have reached the receiver.
+func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err error) {
+	if a.ctlConn == nil {
+		c, err := net.DialTimeout("tcp4", net.JoinHostPort(peer, strconv.Itoa(linkCtlPort)), 1500*time.Millisecond)
+		if err != nil {
+			return 0, false, false, err
 		}
-		a.ctlConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
-		var line string
-		if _, err = io.WriteString(a.ctlConn, cmd+"\n"); err == nil {
-			line, err = a.ctlReader.ReadString('\n')
-		}
-		if err == nil {
+		a.ctlConn, a.ctlReader = c, bufio.NewReader(c)
+	}
+	a.ctlConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+	var line string
+	if _, err = io.WriteString(a.ctlConn, cmd+"\n"); err == nil {
+		if line, err = a.ctlReader.ReadString('\n'); err == nil {
 			pct, muted, err = parseVolLine(line)
-			if err == nil {
-				a.mu.Lock()
-				a.remotePct, a.linkMuted = pct, muted
-				a.mu.Unlock()
-				a.ctlOK.Store(true)
-				return pct, muted, nil
-			}
 		}
+	}
+	if err != nil {
 		a.ctlConn.Close()
 		a.ctlConn = nil
 	}
-	if a.ctlOK.Swap(false) {
-		logf("event=link_control_lost peer=%s error=%v", peer, err)
+	return pct, muted, true, err
+}
+
+// linkCommand sends one command to the receiver and records the volume it
+// reports. A read-only "get", or a command that never left this machine, is
+// retried once on a fresh connection. A change whose outcome is unknown is never
+// resent, since resending "mute" would undo it and resending a step would double
+// it; the view is refreshed with a "get" instead and the change reported as
+// unconfirmed.
+func (a *App) linkCommand(peer, cmd string) (pct int, muted bool, err error) {
+	a.ctlMu.Lock()
+	defer a.ctlMu.Unlock()
+	pct, muted, sent, err := a.linkExchange(peer, cmd)
+	if err != nil && (!sent || cmd == "get") {
+		pct, muted, _, err = a.linkExchange(peer, cmd)
 	}
-	return 0, false, err
+	view, viewErr := err == nil, err
+	if err != nil && cmd != "get" {
+		if p, m, _, gerr := a.linkExchange(peer, "get"); gerr == nil {
+			pct, muted, view, viewErr = p, m, true, nil
+		}
+		err = fmt.Errorf("%q not confirmed: %w", cmd, err)
+	}
+	if view {
+		a.mu.Lock()
+		a.remotePct, a.linkMuted = pct, muted
+		a.mu.Unlock()
+		a.ctlOK.Store(true)
+	} else if a.ctlOK.Swap(false) {
+		logf("event=link_control_lost peer=%s error=%v", peer, viewErr)
+	}
+	return pct, muted, err
 }
 
 func (a *App) closeLinkControl() {
@@ -261,11 +309,9 @@ func (a *App) closeLinkControl() {
 }
 
 // pollLinkVolume keeps the sender's view of the link volume current, so its UI
-// and tray follow changes made on the receiver, and so the keys are taken over
-// only while the receiver answers.
+// and tray follow changes made on the receiver.
 func (a *App) pollLinkVolume(ctx context.Context, peer string) {
 	defer a.wg.Done()
-	defer a.closeLinkControl()
 	for {
 		a.linkCommand(peer, "get")
 		select {
@@ -287,43 +333,87 @@ func keyCommand(k volKey) string {
 	}
 }
 
-// volumeKeyFilter runs on the OS hook thread and must return at once. While the
-// hook is installed every volume key belongs to the link, even while the receiver
-// is not answering: passing one to the OS would unmute this machine's speakers.
-func (a *App) volumeKeyFilter(k volKey, down bool) bool {
-	if down {
+// forwardVolumeKeys sends this bridge run's taken keys to the receiver. Presses
+// still queued when the run stops are dropped.
+func (a *App) forwardVolumeKeys(ctx context.Context, peer string, keys <-chan volKey) {
+	defer a.wg.Done()
+	for {
 		select {
-		case a.keyCh <- k:
-		default: // a burst beyond the queue is dropped rather than blocking input
+		case <-ctx.Done():
+			return
+		case k := <-keys:
+			if ctx.Err() != nil {
+				return
+			}
+			if _, _, err := a.linkCommand(peer, keyCommand(k)); err != nil {
+				logf("event=link_volume_key_failed key=%d error=%v", k, err)
+			}
 		}
 	}
-	return true
 }
 
-// syncVolumeKeys takes over this machine's output exactly while it should: the
-// setting is on, the bridge is running, and this device only sends to a host.
-func (a *App) syncVolumeKeys() {
-	a.mu.Lock()
-	want := a.cfg.VolumeKeys && a.active && remoteLinkVolume(a.cfg)
-	a.mu.Unlock()
-	a.keyOnce.Do(func() {
-		a.keyCh = make(chan volKey, 16)
-		go func() {
-			for k := range a.keyCh {
-				a.mu.Lock()
-				p := a.cfg.PeerIP
-				a.mu.Unlock()
-				if _, _, err := a.linkCommand(p, keyCommand(k)); err != nil {
-					logf("event=link_volume_key_failed key=%d error=%v", k, err)
-				}
+// keyFilter returns the hook filter for one bridge run. It runs on the OS hook
+// thread and must return at once. While the hook is installed every volume key
+// belongs to the link, even while the receiver is not answering: passing one to
+// the OS would unmute this machine's speakers.
+func keyFilter(keys chan<- volKey) func(volKey, bool) bool {
+	return func(k volKey, down bool) bool {
+		if down {
+			select {
+			case keys <- k:
+			default: // a burst beyond the queue is dropped rather than blocking input
 			}
-		}()
-	})
-	a.setMuteHold(want)
-	if err := setVolumeKeyHook(want, a.volumeKeyFilter); err != nil {
-		logf("event=volume_keys_unavailable error=%v", err)
+		}
+		return true
 	}
 }
+
+// reconcileTakeoverLocked takes over this machine's output exactly while it
+// should: the setting is on, the bridge is running, and this device only sends
+// to a host. The caller holds a.life, so no other transition can interleave.
+func (a *App) reconcileTakeoverLocked() {
+	a.mu.Lock()
+	want := a.cfg.VolumeKeys && a.active && remoteLinkVolume(a.cfg) && a.keyCh != nil
+	a.mu.Unlock()
+	var issues []string
+	if err := a.setMuteHold(want); err != nil {
+		issues = append(issues, "could not mute this machine's speakers: "+err.Error())
+	}
+	var filter func(volKey, bool) bool
+	if want {
+		filter = keyFilter(a.keyCh)
+	}
+	if err := installKeyHook(want, filter); err != nil {
+		issues = append(issues, "could not take the volume keys: "+err.Error())
+	}
+	issue := strings.Join(issues, "; ")
+	a.mu.Lock()
+	changed := issue != a.takeoverIssue
+	a.takeoverIssue = issue
+	a.mu.Unlock()
+	if changed && issue != "" {
+		logf("event=takeover_incomplete issue=%q", issue)
+	}
+}
+
+// SetVolumeKeys turns the output takeover on or off.
+func (a *App) SetVolumeKeys(on bool) string {
+	if a.daemon != "" {
+		var r string
+		json.Unmarshal(a.rpc("SetVolumeKeys", on), &r)
+		return r
+	}
+	a.life.Lock()
+	defer a.life.Unlock()
+	a.mu.Lock()
+	a.cfg.VolumeKeys = on
+	a.saveConfig()
+	a.mu.Unlock()
+	a.reconcileTakeoverLocked()
+	return "saved"
+}
+
+// ---- local output mute hold ---------------------------------------------
 
 // localOutput is this machine's default playback device, as the mute hold sees it.
 type localOutput interface {
@@ -360,12 +450,11 @@ func (h *muteHold) step() {
 	}
 }
 
+// release restores every device the hold touched to its state before the hold.
 func (h *muteHold) release() {
 	for id, was := range h.prior {
-		if !was {
-			if err := h.out.setMute(id, false); err != nil {
-				logf("event=local_output_restore_failed device=%s error=%v", id, err)
-			}
+		if err := h.out.setMute(id, was); err != nil {
+			logf("event=local_output_restore_failed device=%s error=%v", id, err)
 		}
 	}
 	h.prior = map[string]bool{}
@@ -375,58 +464,53 @@ func (h *muteHold) release() {
 // volume gesture, another app) can play before the hold mutes it again.
 const muteHoldInterval = 100 * time.Millisecond
 
-func (a *App) setMuteHold(on bool) {
+// setMuteHold starts or stops the mute hold. Starting waits until the hold has
+// opened the OS audio API and muted the output once, and returns any failure
+// with nothing left running, so a later call can try again.
+func (a *App) setMuteHold(on bool) error {
 	a.holdMu.Lock()
 	defer a.holdMu.Unlock()
 	if on == (a.holdStop != nil) {
-		return
+		return nil
 	}
 	if !on {
 		close(a.holdStop)
 		<-a.holdDone
 		a.holdStop, a.holdDone = nil, nil
-		return
+		return nil
 	}
-	stop, done := make(chan struct{}), make(chan struct{})
-	a.holdStop, a.holdDone = stop, done
+	stop, done, ready := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
 		defer close(done)
 		runtime.LockOSThread() // the OS audio API is bound to the thread that opened it
 		defer runtime.UnlockOSThread()
-		out, closeOut, err := openLocalOutput()
+		out, closeOut, err := openOutput()
 		if err != nil {
-			logf("event=local_output_hold_unavailable error=%v", err)
+			ready <- err
 			return
 		}
 		defer closeOut()
 		h := &muteHold{out: out, prior: map[string]bool{}}
+		h.step()
+		ready <- nil
 		logf("event=local_output_hold state=on")
 		t := time.NewTicker(muteHoldInterval)
 		defer t.Stop()
 		for {
-			h.step()
 			select {
 			case <-stop:
 				h.release()
 				logf("event=local_output_hold state=off")
 				return
 			case <-t.C:
+				h.step()
 			}
 		}
 	}()
-}
-
-// SetVolumeKeys turns the volume-key takeover on or off.
-func (a *App) SetVolumeKeys(on bool) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("SetVolumeKeys", on), &r)
-		return r
+	if err := <-ready; err != nil {
+		<-done
+		return err
 	}
-	a.mu.Lock()
-	a.cfg.VolumeKeys = on
-	a.saveConfig()
-	a.mu.Unlock()
-	a.syncVolumeKeys()
-	return "saved"
+	a.holdStop, a.holdDone = stop, done
+	return nil
 }

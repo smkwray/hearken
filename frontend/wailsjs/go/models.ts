@@ -73,6 +73,7 @@ export namespace main {
 	    linkReachable: boolean;
 	    volumeKeys: boolean;
 	    linkMuted: boolean;
+	    takeoverIssue: string;
 	    missingDeps: string[];
 	    note: string;
 	    role: string;
@@ -110,6 +111,7 @@ export namespace main {
 	        this.linkReachable = source["linkReachable"];
 	        this.volumeKeys = source["volumeKeys"];
 	        this.linkMuted = source["linkMuted"];
+	        this.takeoverIssue = source["takeoverIssue"];
 	        this.missingDeps = source["missingDeps"];
 	        this.note = source["note"];
 	        this.role = source["role"];
