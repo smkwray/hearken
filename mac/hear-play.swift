@@ -1,12 +1,109 @@
-// Receive-only playback on the Mac's default output. A sparse stream may pause
-// between any two blocks; the player node renders silence until more arrive.
+// Receive-only 48 kHz stereo PCM playback on the Mac's default output.
 import AVFoundation
 import Darwin
 import Foundation
 
+// The system atomic operations keep the real-time callback lock-free and
+// support the same macOS versions as the bridge.
+final class AtomicCounter {
+    private let storage = UnsafeMutablePointer<Int64>.allocate(capacity: 1)
+
+    init() { storage.initialize(to: 0) }
+
+    deinit {
+        storage.deinitialize(count: 1)
+        storage.deallocate()
+    }
+
+    func load() -> Int { Int(OSAtomicAdd64Barrier(0, storage)) }
+    func add(_ amount: Int) { _ = OSAtomicAdd64Barrier(Int64(amount), storage) }
+}
+
 func finish(_ message: String, status: Int32 = 1) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(status)
+}
+
+// One network producer and one Core Audio consumer. Publish a frame only after
+// writing both channels, then make its slot reusable only after copying it out.
+final class Playout {
+    static let rate = 48_000
+    static let fade = 240 // 5 ms
+    let written = AtomicCounter()
+    let consumed = AtomicCounter()
+    let closed = AtomicCounter()
+    let underruns = AtomicCounter()
+    let activeUnderruns = AtomicCounter()
+    let rendered = AtomicCounter()
+    private let target: Int
+    private let capacity: Int
+    private let pcm: UnsafeMutablePointer<SIMD2<Float>>
+    // The render thread owns these fields.
+    private var playing = false
+    private var envelope = 0
+    private var quietFrames = fade * 20
+
+    init(targetMs: Int) {
+        target = Self.rate * targetMs / 1000
+        capacity = target + Self.rate / 10
+        pcm = .allocate(capacity: capacity)
+        pcm.initialize(repeating: .zero, count: capacity)
+    }
+
+    deinit {
+        pcm.deinitialize(count: capacity)
+        pcm.deallocate()
+    }
+
+    func append(_ samples: [Int16], frames: Int) -> Bool {
+        let end = written.load()
+        if end - consumed.load() + frames > capacity { return false }
+        for i in 0..<frames {
+            pcm[(end + i) % capacity] = SIMD2(
+                Float(Int16(littleEndian: samples[2 * i])) / 32_768,
+                Float(Int16(littleEndian: samples[2 * i + 1])) / 32_768)
+        }
+        written.add(frames)
+        return true
+    }
+
+    func render(_ frames: Int, left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>) {
+        let start = consumed.load()
+        let available = written.load() - start
+        let ending = closed.load() != 0
+        if available >= target || (ending && available > 0) { playing = true }
+        let count = playing ? min(available, frames) : 0
+        for i in 0..<count {
+            let sample = pcm[(start + i) % capacity]
+            // Keep envelope continuity if fresh PCM arrives mid-fade.
+            envelope = min(envelope + 1, Self.fade, available - i - 1)
+            let multiplier = Float(envelope) / Float(Self.fade)
+            left[i] = sample.x * multiplier
+            right[i] = sample.y * multiplier
+            if max(abs(sample.x), abs(sample.y)) > 0.0005 {
+                quietFrames = 0
+            } else {
+                quietFrames = min(quietFrames + 1, Self.fade * 20)
+            }
+        }
+        for i in count..<frames {
+            left[i] = 0
+            right[i] = 0
+        }
+        if playing && count == available {
+            if !ending {
+                underruns.add(1)
+                if quietFrames < Self.fade * 20 {
+                    activeUnderruns.add(1)
+                }
+            }
+            playing = false
+            envelope = 0
+            quietFrames = Self.fade * 20
+        }
+        if count > 0 { consumed.add(count) }
+        rendered.add(frames)
+    }
 }
 
 let args = CommandLine.arguments
@@ -29,7 +126,46 @@ guard setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayou
           pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
               bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
           }
-      }) == 0, listen(listener, 1) == 0 else { finish("listen: \(String(cString: strerror(errno)))") }
+      }) == 0 else { finish("bind: \(String(cString: strerror(errno)))") }
+let rawTarget = ProcessInfo.processInfo.environment["BRIDGE_PLAYOUT_MS"] ?? "140"
+guard let targetMs = Int(rawTarget), (50...240).contains(targetMs) else {
+    finish("BRIDGE_PLAYOUT_MS must be between 50 and 240 ms")
+}
+let playout = Playout(targetMs: targetMs)
+let engine = AVAudioEngine()
+let format = AVAudioFormat(standardFormatWithSampleRate: Double(Playout.rate), channels: 2)!
+let source = AVAudioSourceNode(format: format) { _, _, count, output in
+    let buffers = UnsafeMutableAudioBufferListPointer(output)
+    guard buffers.count == 2,
+          let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+          let right = buffers[1].mData?.assumingMemoryBound(to: Float.self) else {
+        return kAudio_ParamError
+    }
+    playout.render(Int(count), left: left, right: right)
+    if gain != 1 {
+        for i in 0..<Int(count) {
+            left[i] *= gain
+            right[i] *= gain
+        }
+    }
+    return noErr
+}
+engine.attach(source)
+engine.connect(source, to: engine.mainMixerNode, format: format)
+let observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                      object: engine, queue: nil) { _ in
+    finish("output configuration changed; reopening")
+}
+do { try engine.start() } catch { finish("output start: \(error)") }
+
+// Hold off the sender until the device clock is running. Bluetooth startup can
+// take seconds, which would otherwise leave stale audio in the TCP receive queue.
+let ready = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+while playout.rendered.load() == 0 {
+    guard DispatchTime.now().uptimeNanoseconds < ready else { finish("output did not start rendering") }
+    usleep(5_000)
+}
+guard listen(listener, 1) == 0 else { finish("listen: \(String(cString: strerror(errno)))") }
 let peer = accept(listener, nil, nil)
 guard peer >= 0 else { finish("accept: \(String(cString: strerror(errno)))") }
 close(listener)
@@ -37,30 +173,28 @@ var timeout = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32(timeoutMs % 1000 
 guard setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0
 else { finish("read timeout: \(String(cString: strerror(errno)))") }
 
-let engine = AVAudioEngine()
-let player = AVAudioPlayerNode()
-let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
-engine.attach(player)
-engine.connect(player, to: engine.mainMixerNode, format: format)
-player.volume = gain
-do { try engine.start() } catch { finish("output start: \(error)") }
-let observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
-                                                      object: engine, queue: nil) { _ in
-    finish("output configuration changed; reopening")
-}
-player.play()
-
-// Only this network thread allocates or converts. Each completion releases one
-// fixed buffer after the player consumes it. TCP supplies backpressure.
+// Device callbacks only copy/fade. All socket reads, telemetry, and backpressure
+// run here. The audio callback only reads from the bounded PCM queue.
 let frames = 960
-let buffers = (0..<4).map { _ in AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))! }
-let free = buffers.map { _ in DispatchSemaphore(value: 1) }
 var samples = [Int16](repeating: 0, count: frames * 2)
-var slot = 0
-var totalFrames: UInt64 = 0
+var nextReport = DispatchTime.now().uptimeNanoseconds
+var maxGapMs = 0
+func report() {
+    let queued = playout.written.load() - playout.consumed.load()
+    FileHandle.standardError.write(Data(("playout target_ms=\(targetMs) queue_ms=\(queued / 48) "
+        + "received_frames=\(playout.written.load()) "
+        + "played_frames=\(playout.consumed.load()) "
+        + "render_frames=\(playout.rendered.load()) "
+        + "underruns=\(playout.underruns.load()) "
+        + "active_underruns=\(playout.activeUnderruns.load()) "
+        + "max_read_wait_ms=\(maxGapMs)\n").utf8))
+    maxGapMs = 0
+}
+
 while true {
     var filled = 0
     let count = samples.count * MemoryLayout<Int16>.size
+    let readStart = DispatchTime.now().uptimeNanoseconds
     let end = samples.withUnsafeMutableBytes { raw -> String? in
         while filled < count {
             let n = recv(peer, raw.baseAddress!.advanced(by: filled), count - filled, 0)
@@ -70,34 +204,34 @@ while true {
         }
         return nil
     }
+    let now = DispatchTime.now().uptimeNanoseconds
+    maxGapMs = max(maxGapMs, Int((now - readStart) / 1_000_000))
     if filled >= 4 {
-        let ready = free[slot]
-        guard ready.wait(timeout: .now() + 2) == .success else { finish("render stalled; reopening") }
-        let buffer = buffers[slot]
-        let n = filled / 4
-        buffer.frameLength = AVAudioFrameCount(n)
-        let channels = buffer.floatChannelData!
-        for i in 0..<n {
-            channels[0][i] = Float(Int16(littleEndian: samples[2*i])) / 32768
-            channels[1][i] = Float(Int16(littleEndian: samples[2*i + 1])) / 32768
+        let deadline = now + 2_000_000_000
+        while !playout.append(samples, frames: filled / 4) {
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { finish("render stalled; reopening") }
+            usleep(2_000)
         }
-        player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { _ in ready.signal() }
-        totalFrames += UInt64(n)
-        slot = (slot + 1) % buffers.count
+    }
+    if now >= nextReport {
+        report()
+        nextReport = now + 5_000_000_000
     }
     if let reason = end {
-        if reason == "peer closed" && totalFrames > 0 {
-            // A FIN can arrive while the last buffers are still in the mixer.
-            // Queue one silent frame after them and bound the device drain.
-            let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1)!
-            tail.frameLength = 1
-            tail.floatChannelData![0][0] = 0
-            tail.floatChannelData![1][0] = 0
-            let drained = DispatchSemaphore(value: 0)
-            player.scheduleBuffer(tail, completionCallbackType: .dataPlayedBack) { _ in drained.signal() }
-            guard drained.wait(timeout: .now() + 2) == .success else { finish("output drain timed out") }
+        if reason == "peer closed" {
+            playout.closed.add(1)
+            let deadline = now + 2_000_000_000
+            let written = playout.written.load()
+            while playout.consumed.load() < written {
+                guard DispatchTime.now().uptimeNanoseconds < deadline else { finish("output drain timed out") }
+                usleep(2_000)
+            }
+            if written > 0 {
+                let drain = min(0.5, max(0.05, engine.outputNode.presentationLatency + 0.05))
+                usleep(useconds_t(drain * 1_000_000))
+            }
         }
-        finish("\(reason); scheduled_frames=\(totalFrames) trailing_bytes=\(filled % 4)",
-               status: reason == "peer closed" && filled % 4 == 0 ? 0 : 1)
+        report()
+        finish("\(reason); trailing_bytes=\(filled % 4)", status: reason == "peer closed" && filled % 4 == 0 ? 0 : 1)
     }
 }

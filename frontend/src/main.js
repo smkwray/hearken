@@ -178,7 +178,7 @@ document.querySelectorAll('#dir button').forEach((b) => b.addEventListener('clic
 document.querySelectorAll('#role button').forEach((b) => b.addEventListener('click', async () => { msg('switching mode…'); msg(await SetRole(b.dataset.role)); setTimeout(refresh, 700); }));
 $('verify').addEventListener('click', async () => { msg('verifying…'); msg(await Verify()); });
 $('mark').addEventListener('click', async () => { msg(await MarkGlitch()); });
-// 4th arg is the legacy playoutMs field — 0 leaves it untouched; the receiver derives its own target.
+// The fourth argument is playoutMs. Pass 0 to preserve the saved value.
 $('apply').addEventListener('click', async () => { msg('applying…'); const r = await ApplyParams(parseInt($('snd').value), parseInt($('cap').value), 16, 0, parseInt($('peert').value)); touched = false; msg(r); setTimeout(refresh, 800); });
 $('autostart').addEventListener('change', async () => { await SetAutoStart($('autostart').checked); });
 $('vol').addEventListener('input', () => { $('vol-v').textContent = $('vol').value + '%'; });

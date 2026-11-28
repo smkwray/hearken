@@ -40,6 +40,10 @@ The prebuilt apps on the [Releases](https://github.com/smkwray/hearken/releases)
 
 When the Mac sends audio, hearken switches its output to a multi-output device named Bridge Out, which plays through your current output and feeds BlackHole for capture. Windows audio plays on the Mac's selected output with **Client→Host**, and on its built-in headphones or speakers with **Both**. Windows playback follows the default output device, including Bluetooth headphones that connect later.
 
+For **Client→Host** on a Mac, quit hearken, edit `playoutMs` in
+`~/Library/Application Support/hearken/config.json`, and reopen hearken.
+It defaults to 140 ms and accepts 50–240 ms. A higher value tolerates more jitter and adds delay.
+
 ## Networking
 
 Port 45000 carries the host's audio and port 45001 carries the client's, as 48 kHz 16-bit stereo. Over Tailscale, use the host's `100.x` address. On a plain LAN, use its LAN address and allow both ports through the Mac's firewall.

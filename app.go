@@ -51,7 +51,7 @@ type Config struct {
 	SndBufKB  int    `json:"sndBufKB"`
 	CaptureMs int    `json:"captureMs"`
 	RecvBufKB int    `json:"recvBufKB"` // legacy config field; retained for compatible config reads
-	PlayoutMs int    `json:"playoutMs"` // legacy config field; the Windows receiver measures its own target
+	PlayoutMs int    `json:"playoutMs"` // prebuffer for the receive-only Mac host
 	VolumePct int    `json:"volumePct"` // playback gain on THIS device, 0-100 (100 = unity)
 	// PeerTimeoutMs is how long a leg waits for bytes before declaring the link dead
 	// and letting the supervisor relaunch it. Too low and a leg with no peer connected
@@ -61,8 +61,17 @@ type Config struct {
 	AutoStart     bool `json:"autoStart"`
 }
 
+const defaultPlayoutMs = 140
+
+func macPlayoutMs(ms int) int {
+	if ms == 0 {
+		return defaultPlayoutMs
+	}
+	return min(240, max(50, ms))
+}
+
 func defaultConfig() Config {
-	return Config{PeerIP: "", Role: "", Direction: "both", SndBufKB: 16, CaptureMs: 21, RecvBufKB: 16, PlayoutMs: 140, VolumePct: 100, PeerTimeoutMs: 8000, AutoStart: true}
+	return Config{PeerIP: "", Role: "", Direction: "both", SndBufKB: 16, CaptureMs: 21, RecvBufKB: 16, PlayoutMs: defaultPlayoutMs, VolumePct: 100, PeerTimeoutMs: 8000, AutoStart: true}
 }
 
 // peerTimeoutUs renders the link read timeout for ffmpeg's tcp: URL, in microseconds.
@@ -373,9 +382,7 @@ func (a *App) loadConfig() Config {
 	if b, err := os.ReadFile(configPath()); err == nil {
 		_ = json.Unmarshal(b, &c)
 	}
-	// Playout is now an internal adaptive policy. Normalize stale troubleshooting
-	// values (notably 450 ms) so status and future saves do not imply a live knob.
-	c.PlayoutMs = 140
+	c.PlayoutMs = macPlayoutMs(c.PlayoutMs)
 	return c
 }
 func (a *App) saveConfig() {
@@ -1032,8 +1039,10 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 				if addr == "" {
 					addr = "0.0.0.0"
 				}
-				return exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), addr,
-					strconv.Itoa(talkPort), strconv.Itoa(peerTimeoutUs(cfg)/1000), gainArg(cfg)), true
+				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), addr,
+					strconv.Itoa(talkPort), strconv.Itoa(peerTimeoutUs(cfg)/1000), gainArg(cfg))
+				cmd.Env = append(os.Environ(), fmt.Sprintf("BRIDGE_PLAYOUT_MS=%d", macPlayoutMs(cfg.PlayoutMs)))
+				return cmd, true
 			}
 			// timeout: the sender keepalives every ≤2s even while squelched, so a silent
 			// link for longer than this = half-open (peer slept/vanished). ffmpeg exits,
@@ -1209,7 +1218,7 @@ func (a *App) ApplyParams(sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs int
 		a.cfg.RecvBufKB = recvKB
 	}
 	if playoutMs >= 50 {
-		a.cfg.PlayoutMs = playoutMs
+		a.cfg.PlayoutMs = macPlayoutMs(playoutMs)
 	}
 	if peerTimeoutMs >= 2000 {
 		a.cfg.PeerTimeoutMs = peerTimeoutMs
