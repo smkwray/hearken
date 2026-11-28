@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestReceiveOnlyHostUsesDefaultOutputHelper(t *testing.T) {
@@ -94,5 +96,48 @@ func TestReceiverPlayerStartsAtCurrentLinkVolume(t *testing.T) {
 	cmd, _ = app.buildCmd(context.Background(), roleHostPlayServe, stale)
 	if cmd.Args[len(cmd.Args)-1] != "0.000" {
 		t.Fatalf("muted link launched the player at %s", cmd.Args[len(cmd.Args)-1])
+	}
+}
+
+// A volume change made while the direction is changing must be applied in the
+// mode the bridge ends up in. Taking the old receive-only path would report the
+// change while the new (Both) player keeps playing at the old gain.
+func TestSetVolumeSerializesDirectionChange(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // no helpers installed, so the restart cannot launch anything
+	app := NewApp()
+	app.cfg.Role, app.cfg.Direction, app.cfg.VolumePct = "host", "clientToHost", 80
+	app.active = true // a running receive-only bridge
+	sink := &lineSink{}
+	app.setLinkIn(sink) // the receive-only player's live gain channel
+
+	app.life.Lock() // a direction change has begun
+	done := make(chan string, 1)
+	go func() { done <- app.SetVolume(0) }()
+	select {
+	case r := <-done:
+		app.life.Unlock()
+		t.Fatalf("SetVolume acted during the transition, through the old mode: %q (player got %q)", r, sink.last())
+	case <-time.After(150 * time.Millisecond):
+	}
+	// The production transition: change direction, stop, start again.
+	restart := app.reconfigureLocked(func(c *Config) { c.Direction = "both" })
+	app.setLinkIn(nil) // the Both player (ffmpeg) has no live gain channel
+	app.life.Unlock()
+	if !strings.Contains(restart, "Missing dependencies") {
+		t.Fatalf("test restart was not contained: %q", restart)
+	}
+	var r string
+	select {
+	case r = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetVolume never finished after the transition (lifecycle deadlock)")
+	}
+	if strings.Contains(r, "Link volume") || sink.last() != "" {
+		t.Fatalf("volume applied through the live receive-only path: %q, player got %q", r, sink.last())
+	}
+	// The Both player is ffmpeg, launched by buildCmd with gainArg of the run's config.
+	play := ffmpegPlay(context.Background(), "tcp://0.0.0.0:45001?listen=1", "0", gainArg(app.cfg))
+	if app.cfg.VolumePct != 0 || !slices.Contains(play.Args, "volume=0.000") {
+		t.Fatalf("the Both player would launch with %v (stored %d), want volume=0.000", play.Args, app.cfg.VolumePct)
 	}
 }

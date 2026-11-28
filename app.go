@@ -1308,15 +1308,18 @@ func (a *App) SetVolume(pct int) string {
 	}
 	pct = min(100, max(0, pct))
 	cmd := "set " + strconv.Itoa(pct)
+	// One lifecycle operation from choosing the mode to applying it, so a change of
+	// direction, role or peer cannot leave the volume applied the old way: the
+	// mode is read only after any transition in progress has finished.
+	a.life.Lock()
+	defer a.life.Unlock()
 	a.mu.Lock()
 	cfg := a.cfg
 	a.mu.Unlock()
 	switch {
 	case remoteLinkVolume(cfg):
-		// Serialized with peer changes, and sent to the running bridge's own peer,
-		// so a request from before a peer change cannot reach the previous host.
-		a.life.Lock()
-		defer a.life.Unlock()
+		// Sent to the running bridge's own host, so a request from before a peer
+		// change cannot reach the previous host.
 		if a.runPeer == "" {
 			return "Start the bridge to change the link volume."
 		}
@@ -1331,7 +1334,7 @@ func (a *App) SetVolume(pct int) string {
 		a.mu.Unlock()
 		return fmt.Sprintf("Link volume %d%%", pct)
 	}
-	return a.reconfigure(func(c *Config) { c.VolumePct = pct })
+	return a.reconfigureLocked(func(c *Config) { c.VolumePct = pct })
 }
 
 func peerName() string {
@@ -1397,6 +1400,10 @@ func (a *App) MarkGlitch() string {
 func (a *App) reconfigure(change func(*Config)) string {
 	a.life.Lock()
 	defer a.life.Unlock()
+	return a.reconfigureLocked(change)
+}
+
+func (a *App) reconfigureLocked(change func(*Config)) string {
 	a.mu.Lock()
 	change(&a.cfg)
 	a.saveConfig()
