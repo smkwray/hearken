@@ -61,7 +61,7 @@ type Config struct {
 	// against coreaudiod, which starves the capture leg feeding the peer.
 	PeerTimeoutMs int  `json:"peerTimeoutMs"`
 	AutoStart     bool `json:"autoStart"`
-	VolumeKeys    bool `json:"volumeKeys"` // a send-only client's volume keys drive the host's link volume while it streams
+	VolumeKeys    bool `json:"volumeKeys"` // a streaming send-only client mutes its own output and its volume keys drive the host's link volume
 }
 
 const defaultPlayoutMs = 140
@@ -163,7 +163,6 @@ type App struct {
 	linkMu      sync.Mutex
 	linkIn      io.Writer   // running player's stdin, for live link gain (guarded by linkMu)
 	saveTimer   *time.Timer // coalesces key-driven config saves (guarded by linkMu)
-	linkUp      atomic.Bool // the capture helper holds a connection to the peer
 	linkMuted   bool        // link mute: owned by the receiver, mirrored by the sender (guarded by mu; not persisted)
 	remotePct   int         // sender: the receiver's link volume as last reported (guarded by mu)
 	ctlMu       sync.Mutex
@@ -172,6 +171,9 @@ type App struct {
 	ctlOK       atomic.Bool // sender: the receiver answered the last link-control command
 	keyCh       chan volKey
 	keyOnce     sync.Once
+	holdMu      sync.Mutex
+	holdStop    chan struct{} // closes to release the local output mute hold (guarded by holdMu)
+	holdDone    chan struct{}
 	daemon      string       // "" = run the bridge locally (daemon mode); non-"" = proxy to that URL (window mode)
 	hc          *http.Client // window mode HTTP client
 }
@@ -902,13 +904,10 @@ func (a *App) writeChildLine(bridgeStart time.Time, r role, generation, pid int,
 		pid, generation, streamID, source, strconv.Quote(line))
 }
 
-func (a *App) pumpChildLines(bridgeStart time.Time, r role, generation, pid int, streamID, source string, scanner *bufio.Scanner, onLine func(string), done *sync.WaitGroup) {
+func (a *App) pumpChildLines(bridgeStart time.Time, r role, generation, pid int, streamID, source string, scanner *bufio.Scanner, done *sync.WaitGroup) {
 	defer done.Done()
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
-		if onLine != nil {
-			onLine(scanner.Text())
-		}
 		a.writeChildLine(bridgeStart, r, generation, pid, streamID, source, scanner.Text())
 	}
 	if err := scanner.Err(); err != nil {
@@ -956,11 +955,6 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 	if err != nil {
 		return fmt.Errorf("stderr pipe: %w", err)
 	}
-	var onLine func(string)
-	if r == roleClientCapDial { // the capture helper reports when it holds the peer
-		onLine = a.noteCaptureLine
-		defer a.linkUp.Store(false)
-	}
 	if liveGain {
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
@@ -985,8 +979,8 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 	streamID := fmt.Sprintf("%s-%d-%d", r.label(), generation, time.Now().UnixNano())
 	var pumps sync.WaitGroup
 	pumps.Add(2)
-	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stdout", bufio.NewScanner(stdout), onLine, &pumps)
-	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stderr", bufio.NewScanner(stderr), onLine, &pumps)
+	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stdout", bufio.NewScanner(stdout), &pumps)
+	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stderr", bufio.NewScanner(stderr), &pumps)
 	a.writeChildLine(bridgeStart, r, generation, pid, streamID, "supervisor", "event=child_started")
 	if peer != "" {
 		a.writeChildLine(bridgeStart, r, generation, pid, streamID, "supervisor", "event=path path="+pathType(peer)+" peer="+peer)

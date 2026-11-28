@@ -59,6 +59,20 @@ func (s *lineSink) last() string {
 	return s.lines[len(s.lines)-1]
 }
 
+// isolateConfig points every OS's config directory at a temp dir, so a test that
+// saves config can never touch a real installation's (on Windows that is
+// %AppData%, which HOME does not move).
+func isolateConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("AppData", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if p := configPath(); !strings.HasPrefix(p, dir) {
+		t.Fatalf("config path %s escapes the test directory", p)
+	}
+}
+
 // startReceiver runs a receiver's link-control server on a free loopback port.
 func startReceiver(t *testing.T, pct int) (*App, *lineSink, context.CancelFunc) {
 	t.Helper()
@@ -97,7 +111,7 @@ func startReceiver(t *testing.T, pct int) (*App, *lineSink, context.CancelFunc) 
 // The sender's keys must change the volume the receiver actually plays, live, and
 // the sender must show the receiver's real value, not a copy of its own.
 func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateConfig(t)
 	rx, sink, _ := startReceiver(t, 35)
 	tx := NewApp()
 	tx.cfg.VolumePct = 100 // the sender's own setting must play no part
@@ -162,38 +176,85 @@ func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
 	}
 }
 
-// Keys are taken only while the stream is up and the receiver answers. A sender
-// away from its listener, or paired with a receiver that has no link control (an
-// older build), must keep its ordinary volume keys.
-func TestSenderKeysPassThroughUnlessTheReceiverAnswers(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+// While the takeover is on, no volume key may reach the OS, even when the
+// receiver is not answering: on Windows a volume key unmutes the speakers, which
+// is exactly the audio this setting exists to keep off them.
+func TestTakenKeysNeverReachTheOS(t *testing.T) {
+	isolateConfig(t)
 	_, _, stopRx := startReceiver(t, 35)
 	tx := NewApp()
 	tx.keyCh = make(chan volKey, 4)
-	tx.noteCaptureLine("connected")
-	if tx.volumeKeyFilter(keyVolUp, true) {
-		t.Fatal("key swallowed before the receiver answered")
+	if !tx.volumeKeyFilter(keyVolUp, true) {
+		t.Fatal("key passed to the OS before the receiver answered")
 	}
 	if _, _, err := tx.linkCommand("127.0.0.1", "get"); err != nil {
 		t.Fatal(err)
 	}
-	if !tx.volumeKeyFilter(keyVolUp, true) || !tx.volumeKeyFilter(keyVolUp, false) {
-		t.Fatal("key down/up not taken while linked and answered")
+	if !tx.volumeKeyFilter(keyVolDown, false) {
+		t.Fatal("key up passed to the OS")
 	}
-	if len(tx.keyCh) != 1 {
-		t.Fatalf("queued %d presses, want 1 (key up is swallowed, not applied)", len(tx.keyCh))
+	stopRx() // its sockets close asynchronously
+	waitFor(t, "receiver kept answering after it stopped", func() bool {
+		_, _, err := tx.linkCommand("127.0.0.1", "get")
+		return err != nil
+	})
+	if tx.ctlOK.Load() {
+		t.Fatal("sender still believes the receiver answers")
 	}
-	tx.noteCaptureLine("link down (connection reset); retrying...")
-	if tx.volumeKeyFilter(keyVolDown, true) {
-		t.Fatal("key swallowed after the stream went down")
+	if !tx.volumeKeyFilter(keyVolMute, true) {
+		t.Fatal("key passed to the OS after the receiver stopped answering")
 	}
-	tx.noteCaptureLine("connected")
-	stopRx()
-	if _, _, err := tx.linkCommand("127.0.0.1", "get"); err == nil {
-		t.Fatal("command succeeded with the receiver stopped")
+	if len(tx.keyCh) != 2 {
+		t.Fatalf("queued %d presses, want 2 (key up is swallowed, not applied)", len(tx.keyCh))
 	}
-	if tx.volumeKeyFilter(keyVolDown, true) {
-		t.Fatal("key swallowed after the receiver stopped answering")
+}
+
+type fakeOutput struct {
+	def   string
+	muted map[string]bool
+	fail  bool
+}
+
+func (f *fakeOutput) defaultDevice() (string, bool, error) {
+	if f.fail {
+		return "", false, fmt.Errorf("no output device")
+	}
+	return f.def, f.muted[f.def], nil
+}
+
+func (f *fakeOutput) setMute(id string, m bool) error { f.muted[id] = m; return nil }
+
+// The sender's speakers must stay silent for the whole stream: whatever becomes
+// the default output is muted, and anything that unmutes it is undone. Stopping
+// must put back exactly what was there, without unmuting a device that was muted.
+func TestMuteHoldSilencesEveryDefaultOutputAndRestores(t *testing.T) {
+	out := &fakeOutput{def: "speakers", muted: map[string]bool{"speakers": false, "headset": true, "dock": false}}
+	h := &muteHold{out: out, prior: map[string]bool{}}
+	h.step()
+	if !out.muted["speakers"] {
+		t.Fatal("default output left playing")
+	}
+	out.muted["speakers"] = false // a touchpad volume gesture unmutes it
+	h.step()
+	if !out.muted["speakers"] {
+		t.Fatal("an unmute during the stream was not undone")
+	}
+	out.def = "headset" // already muted
+	h.step()
+	out.def = "dock"
+	h.step()
+	h.step() // held muted: must not be mistaken for its state before the stream
+	if !out.muted["dock"] {
+		t.Fatal("a new default output was left playing")
+	}
+	out.fail = true
+	h.step() // no device: nothing recorded, nothing changed
+	h.release()
+	if out.muted["speakers"] || out.muted["dock"] {
+		t.Fatalf("release did not restore unmuted devices: %v", out.muted)
+	}
+	if !out.muted["headset"] {
+		t.Fatal("release unmuted a device that was muted before the stream")
 	}
 }
 
@@ -201,11 +262,7 @@ func TestChildHelperProcess(t *testing.T) {
 	if os.Getenv("HEARKEN_TEST_LINK_CHILD") != "1" {
 		return
 	}
-	fmt.Println("connected")
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	if line == "" {
-		time.Sleep(500 * time.Millisecond) // no stdin: stay up long enough to be observed
-	}
 	fmt.Fprintln(os.Stderr, "received "+strings.TrimSpace(line))
 }
 
@@ -235,9 +292,8 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// The production supervisor path must give the player a live gain channel, and
-// must track the capture helper's link state from its own output.
-func TestSupervisedChildrenCarryLinkState(t *testing.T) {
+// The production supervisor path must give the player a live gain channel.
+func TestSupervisedPlayerReceivesLiveGain(t *testing.T) {
 	rx := &App{bridgeStart: time.Now()}
 	log := runLinkChild(t, rx, roleHostPlayServe, true, func() {
 		waitFor(t, "player stdin never attached", func() bool {
@@ -254,16 +310,4 @@ func TestSupervisedChildrenCarryLinkState(t *testing.T) {
 		t.Fatal("gain channel outlived the player")
 	}
 
-	tx := &App{bridgeStart: time.Now()}
-	sawUp := false
-	runLinkChild(t, tx, roleClientCapDial, false, func() {
-		waitFor(t, "link never reported up", tx.linkUp.Load)
-		sawUp = true
-	})
-	if !sawUp || tx.linkUp.Load() {
-		t.Fatal("link state did not follow the capture child")
-	}
-	if tx.linkIn != nil {
-		t.Fatal("capture child was given a gain channel")
-	}
 }

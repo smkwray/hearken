@@ -60,7 +60,7 @@ app.innerHTML = `
     </div>
 
     <label class="chk"><input type="checkbox" id="autostart"> Start bridge automatically on launch</label>
-    <label class="chk" id="volkeys-row" hidden title="While streaming, this machine's volume keys change the link volume on the receiving machine instead of this machine's speakers. The receiving machine's own keys still control its output."><input type="checkbox" id="volkeys"> Volume keys control the link while streaming</label>
+    <label class="chk" id="volkeys-row" hidden title="While streaming, this machine's speakers stay muted and its volume keys change the link volume on the receiving machine. The receiving machine's own keys still control its output."><input type="checkbox" id="volkeys"> While streaming, mute this PC and use its volume keys for the link</label>
     <div class="statusline" id="msg">…</div>
   </div>
 `;

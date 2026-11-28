@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -16,9 +17,11 @@ import (
 // Link volume. The device that plays the link owns one volume: its Volume slider
 // (VolumePct, linear, plus an in-memory mute). The player takes changes live on
 // stdin, so nothing restarts. A send-only client controls that same volume over a
-// small line protocol on linkCtlPort, and while the stream is up its volume keys
-// step it instead of the sender's own speakers. The receiver's own keys keep
-// controlling its output, so the listener hears link volume × receiver volume.
+// small line protocol on linkCtlPort. With the volumeKeys setting on, a streaming
+// client takes over its own output: its volume keys step the link volume and never
+// reach the OS, and its speakers are held muted (capture is unaffected), so its
+// audio plays only on the receiver. The receiver's own keys keep controlling its
+// output, so the listener hears link volume × receiver volume.
 //
 // Protocol (one line each way): "get" | "step <±n>" | "mute" | "set <n>"
 // → "vol <pct> <muted 0|1>"; anything else → "err".
@@ -273,17 +276,6 @@ func (a *App) pollLinkVolume(ctx context.Context, peer string) {
 	}
 }
 
-// noteCaptureLine tracks whether the capture helper holds a connection to the
-// peer, from its own "connected" / "link down" lines.
-func (a *App) noteCaptureLine(line string) {
-	switch {
-	case line == "connected":
-		a.linkUp.Store(true)
-	case strings.HasPrefix(line, "link down"):
-		a.linkUp.Store(false)
-	}
-}
-
 func keyCommand(k volKey) string {
 	switch k {
 	case keyVolUp:
@@ -295,13 +287,10 @@ func keyCommand(k volKey) string {
 	}
 }
 
-// volumeKeyFilter runs on the OS hook thread and must return at once. It reports
-// whether to swallow the key: only while the stream is up and the receiver
-// answers, so a sender away from its listener keeps its ordinary keys.
+// volumeKeyFilter runs on the OS hook thread and must return at once. While the
+// hook is installed every volume key belongs to the link, even while the receiver
+// is not answering: passing one to the OS would unmute this machine's speakers.
 func (a *App) volumeKeyFilter(k volKey, down bool) bool {
-	if !a.linkUp.Load() || !a.ctlOK.Load() {
-		return false
-	}
 	if down {
 		select {
 		case a.keyCh <- k:
@@ -311,7 +300,7 @@ func (a *App) volumeKeyFilter(k volKey, down bool) bool {
 	return true
 }
 
-// syncVolumeKeys installs the volume-key hook exactly while it could act: the
+// syncVolumeKeys takes over this machine's output exactly while it should: the
 // setting is on, the bridge is running, and this device only sends to a host.
 func (a *App) syncVolumeKeys() {
 	a.mu.Lock()
@@ -330,9 +319,101 @@ func (a *App) syncVolumeKeys() {
 			}
 		}()
 	})
+	a.setMuteHold(want)
 	if err := setVolumeKeyHook(want, a.volumeKeyFilter); err != nil {
 		logf("event=volume_keys_unavailable error=%v", err)
 	}
+}
+
+// localOutput is this machine's default playback device, as the mute hold sees it.
+type localOutput interface {
+	defaultDevice() (id string, muted bool, err error)
+	setMute(id string, muted bool) error
+}
+
+// muteHold keeps whatever device is the default output muted, and remembers each
+// device's state before the hold so releasing it puts things back.
+type muteHold struct {
+	out   localOutput
+	prior map[string]bool // device id → muted before the hold
+	err   string          // last error, logged once
+}
+
+func (h *muteHold) step() {
+	id, muted, err := h.out.defaultDevice()
+	if err == nil && !muted {
+		err = h.out.setMute(id, true)
+	}
+	if err != nil {
+		if err.Error() != h.err {
+			h.err = err.Error()
+			logf("event=local_output_hold_error error=%v", err)
+		}
+		return
+	}
+	h.err = ""
+	if _, seen := h.prior[id]; !seen {
+		h.prior[id] = muted
+	}
+	if !muted {
+		logf("event=local_output_muted device=%s", id)
+	}
+}
+
+func (h *muteHold) release() {
+	for id, was := range h.prior {
+		if !was {
+			if err := h.out.setMute(id, false); err != nil {
+				logf("event=local_output_restore_failed device=%s error=%v", id, err)
+			}
+		}
+	}
+	h.prior = map[string]bool{}
+}
+
+// muteHoldInterval bounds how long anything that unmutes the output (a touchpad
+// volume gesture, another app) can play before the hold mutes it again.
+const muteHoldInterval = 100 * time.Millisecond
+
+func (a *App) setMuteHold(on bool) {
+	a.holdMu.Lock()
+	defer a.holdMu.Unlock()
+	if on == (a.holdStop != nil) {
+		return
+	}
+	if !on {
+		close(a.holdStop)
+		<-a.holdDone
+		a.holdStop, a.holdDone = nil, nil
+		return
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	a.holdStop, a.holdDone = stop, done
+	go func() {
+		defer close(done)
+		runtime.LockOSThread() // the OS audio API is bound to the thread that opened it
+		defer runtime.UnlockOSThread()
+		out, closeOut, err := openLocalOutput()
+		if err != nil {
+			logf("event=local_output_hold_unavailable error=%v", err)
+			return
+		}
+		defer closeOut()
+		h := &muteHold{out: out, prior: map[string]bool{}}
+		logf("event=local_output_hold state=on")
+		t := time.NewTicker(muteHoldInterval)
+		defer t.Stop()
+		for {
+			h.step()
+			select {
+			case <-stop:
+				h.release()
+				logf("event=local_output_hold state=off")
+				return
+			case <-t.C:
+			}
+		}
+	}()
 }
 
 // SetVolumeKeys turns the volume-key takeover on or off.
