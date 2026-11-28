@@ -168,8 +168,10 @@ type App struct {
 	ctlMu       sync.Mutex
 	ctlConn     net.Conn // sender: link-control connection to the receiver (guarded by ctlMu)
 	ctlReader   *bufio.Reader
+	ctlPeer     string      // the host ctlConn is connected to (guarded by ctlMu)
 	ctlOK       atomic.Bool // sender: the receiver answered the last link-control command
 	keyCh       chan volKey // this bridge run's queue of taken volume keys (guarded by life)
+	runPeer     string      // the host this bridge run sends to and controls (guarded by life)
 	holdMu      sync.Mutex
 	holdStop    chan struct{} // closes to release the local output mute hold (guarded by holdMu)
 	holdDone    chan struct{}
@@ -862,9 +864,9 @@ func (a *App) startLocked() string {
 		a.wg.Add(1)
 		go a.serveLinkControl(ctx, linkCtlAddr())
 	}
-	a.keyCh = nil
+	a.keyCh, a.runPeer = nil, ""
 	if remoteLinkVolume(cfg) {
-		a.keyCh = make(chan volKey, 16)
+		a.keyCh, a.runPeer = make(chan volKey, 16), cfg.PeerIP
 		a.wg.Add(2)
 		go a.pollLinkVolume(ctx, cfg.PeerIP)
 		go a.forwardVolumeKeys(ctx, cfg.PeerIP, a.keyCh)
@@ -895,7 +897,7 @@ func (a *App) stopLocked() string {
 		c()
 	}
 	a.wg.Wait()
-	a.keyCh = nil
+	a.keyCh, a.runPeer = nil, ""
 	a.closeLinkControl()
 	a.flushConfigSave()
 	return "Stopped"
@@ -1243,11 +1245,7 @@ func (a *App) SetPeerIP(ip string) string {
 		json.Unmarshal(a.rpc("SetPeerIP", ip), &r)
 		return r
 	}
-	a.mu.Lock()
-	a.cfg.PeerIP = strings.TrimSpace(ip)
-	a.saveConfig()
-	a.mu.Unlock()
-	return a.restart()
+	return a.reconfigure(func(c *Config) { c.PeerIP = strings.TrimSpace(ip) })
 }
 
 func (a *App) SetDirection(dir string) string {
@@ -1256,11 +1254,7 @@ func (a *App) SetDirection(dir string) string {
 		json.Unmarshal(a.rpc("SetDirection", dir), &r)
 		return r
 	}
-	a.mu.Lock()
-	a.cfg.Direction = dir
-	a.saveConfig()
-	a.mu.Unlock()
-	return a.restart()
+	return a.reconfigure(func(c *Config) { c.Direction = dir })
 }
 
 // SetRole switches whether this machine is the host (listens) or client (dials).
@@ -1271,14 +1265,10 @@ func (a *App) SetRole(r string) string {
 		json.Unmarshal(a.rpc("SetRole", r), &res)
 		return res
 	}
-	a.mu.Lock()
 	if r != "host" && r != "client" {
 		r = ""
 	}
-	a.cfg.Role = r
-	a.saveConfig()
-	a.mu.Unlock()
-	return a.restart()
+	return a.reconfigure(func(c *Config) { c.Role = r })
 }
 
 func (a *App) ApplyParams(sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs int) string {
@@ -1287,25 +1277,23 @@ func (a *App) ApplyParams(sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs int
 		json.Unmarshal(a.rpc("ApplyParams", sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs), &r)
 		return r
 	}
-	a.mu.Lock()
-	if sndKB >= 4 {
-		a.cfg.SndBufKB = sndKB
-	}
-	if captureMs >= 3 {
-		a.cfg.CaptureMs = captureMs
-	}
-	if recvKB >= 4 {
-		a.cfg.RecvBufKB = recvKB
-	}
-	if playoutMs >= 50 {
-		a.cfg.PlayoutMs = macPlayoutMs(playoutMs)
-	}
-	if peerTimeoutMs >= 2000 {
-		a.cfg.PeerTimeoutMs = peerTimeoutMs
-	}
-	a.saveConfig()
-	a.mu.Unlock()
-	return a.restart()
+	return a.reconfigure(func(c *Config) {
+		if sndKB >= 4 {
+			c.SndBufKB = sndKB
+		}
+		if captureMs >= 3 {
+			c.CaptureMs = captureMs
+		}
+		if recvKB >= 4 {
+			c.RecvBufKB = recvKB
+		}
+		if playoutMs >= 50 {
+			c.PlayoutMs = macPlayoutMs(playoutMs)
+		}
+		if peerTimeoutMs >= 2000 {
+			c.PeerTimeoutMs = peerTimeoutMs
+		}
+	})
 }
 
 // SetVolume sets the volume (0-100). Where it is the link volume it applies live
@@ -1319,13 +1307,20 @@ func (a *App) SetVolume(pct int) string {
 		return r
 	}
 	pct = min(100, max(0, pct))
+	cmd := "set " + strconv.Itoa(pct)
 	a.mu.Lock()
 	cfg := a.cfg
 	a.mu.Unlock()
-	cmd := "set " + strconv.Itoa(pct)
 	switch {
 	case remoteLinkVolume(cfg):
-		if _, _, err := a.linkCommand(cfg.PeerIP, cmd); err != nil {
+		// Serialized with peer changes, and sent to the running bridge's own peer,
+		// so a request from before a peer change cannot reach the previous host.
+		a.life.Lock()
+		defer a.life.Unlock()
+		if a.runPeer == "" {
+			return "Start the bridge to change the link volume."
+		}
+		if _, _, err := a.linkCommand(a.runPeer, cmd); err != nil {
 			return "Could not confirm the link volume change: the " + peerName() + " did not answer."
 		}
 		return fmt.Sprintf("Link volume %d%%", pct)
@@ -1336,11 +1331,7 @@ func (a *App) SetVolume(pct int) string {
 		a.mu.Unlock()
 		return fmt.Sprintf("Link volume %d%%", pct)
 	}
-	a.mu.Lock()
-	a.cfg.VolumePct = pct
-	a.saveConfig()
-	a.mu.Unlock()
-	return a.restart()
+	return a.reconfigure(func(c *Config) { c.VolumePct = pct })
 }
 
 func peerName() string {
@@ -1401,10 +1392,14 @@ func (a *App) MarkGlitch() string {
 	return "Glitch marked in diagnostics."
 }
 
-func (a *App) restart() string {
+// reconfigure applies a config change and restarts a running bridge in one
+// lifecycle transition, so nothing can act on the new config with the old run.
+func (a *App) reconfigure(change func(*Config)) string {
 	a.life.Lock()
 	defer a.life.Unlock()
 	a.mu.Lock()
+	change(&a.cfg)
+	a.saveConfig()
 	wasActive := a.active
 	a.mu.Unlock()
 	if wasActive {

@@ -290,9 +290,10 @@ func f0(line string) string {
 }
 
 type fakeOutput struct {
-	def   string
-	muted map[string]bool
-	fail  bool
+	def     string
+	muted   map[string]bool
+	fail    bool // the default device cannot be read
+	failSet bool // the mute cannot be set
 }
 
 func (f *fakeOutput) defaultDevice() (string, bool, error) {
@@ -302,7 +303,13 @@ func (f *fakeOutput) defaultDevice() (string, bool, error) {
 	return f.def, f.muted[f.def], nil
 }
 
-func (f *fakeOutput) setMute(id string, m bool) error { f.muted[id] = m; return nil }
+func (f *fakeOutput) setMute(id string, m bool) error {
+	if f.failSet {
+		return fmt.Errorf("mute refused")
+	}
+	f.muted[id] = m
+	return nil
+}
 
 // The sender's speakers must stay silent for the whole stream: whatever becomes
 // the default output is muted, and anything that unmutes it is undone. Stopping
@@ -545,5 +552,103 @@ func TestTakeoverOffWhileStreamingGivesOutputBack(t *testing.T) {
 	}
 	if !a.active {
 		t.Fatal("turning the setting off stopped the bridge")
+	}
+}
+
+// The takeover must not claim the speakers are muted when the first attempt to
+// mute them failed, whether reading the device or setting its mute, and it must
+// take over once the device works again.
+func TestMuteHoldInitialStepFailureRecovery(t *testing.T) {
+	for _, mode := range []string{"device unreadable", "mute refused"} {
+		hook := &fakeHook{}
+		out := &fakeOutput{def: "speakers", muted: map[string]bool{"speakers": false}}
+		out.fail, out.failSet = mode == "device unreadable", mode == "mute refused"
+		withSeams(t, hook.install, func() (localOutput, func(), error) { return out, func() {}, nil })
+		a := streamingClient(t)
+		a.SetVolumeKeys(true)
+		if a.issue() == "" || a.holdStop != nil {
+			t.Fatalf("%s: reported ready (issue %q, hold running %t)", mode, a.issue(), a.holdStop != nil)
+		}
+		out.fail, out.failSet = false, false
+		a.SetVolumeKeys(true)
+		if a.issue() != "" || a.holdStop == nil || !out.muted["speakers"] {
+			t.Fatalf("%s: did not recover (issue %q, muted %t)", mode, a.issue(), out.muted["speakers"])
+		}
+		a.Stop()
+		if out.muted["speakers"] {
+			t.Fatalf("%s: Stop did not restore the speakers", mode)
+		}
+	}
+}
+
+// receiverAt runs a receiver's link control on its own free loopback port.
+func receiverAt(t *testing.T, pct int) (*App, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	rx := NewApp()
+	rx.cfg.VolumePct = pct
+	ctx, cancel := context.WithCancel(context.Background())
+	rx.wg.Add(1)
+	go rx.serveLinkControl(ctx, addr)
+	waitFor(t, "receiver never listened", func() bool {
+		c, err := net.Dial("tcp4", addr)
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	})
+	t.Cleanup(func() { cancel(); rx.wg.Wait(); rx.flushConfigSave() })
+	return rx, addr
+}
+
+// After the sender switches to another host, every command must reach the new
+// host: a cached connection to the old one must not be reused, and a volume
+// request made around the switch must not land on the old host.
+func TestLinkControlStaysWithSelectedPeer(t *testing.T) {
+	isolateConfig(t)
+	rxA, addrA := receiverAt(t, 35)
+	rxB, addrB := receiverAt(t, 20)
+	old := linkCtlTarget
+	linkCtlTarget = func(peer string) string { return map[string]string{"A": addrA, "B": addrB}[peer] }
+	t.Cleanup(func() { linkCtlTarget = old })
+
+	tx := NewApp()
+	tx.cfg.Role, tx.cfg.Direction = "client", "clientToHost"
+	if pct, _, err := tx.linkCommand("A", "get"); err != nil || pct != 35 {
+		t.Fatalf("A: %d %v", pct, err)
+	}
+	if pct, _, err := tx.linkCommand("B", "set 80"); err != nil || pct != 80 || rxB.cfg.VolumePct != 80 {
+		t.Fatalf("command for B went elsewhere: reply %d, B has %d, err %v", pct, rxB.cfg.VolumePct, err)
+	}
+	if rxA.cfg.VolumePct != 35 {
+		t.Fatalf("A changed to %d by a command for B", rxA.cfg.VolumePct)
+	}
+
+	// A slider request issued while a peer change is in progress waits for it and
+	// then controls the new run's host.
+	tx.runPeer = "A"
+	tx.life.Lock() // a transition is in progress
+	done := make(chan string)
+	go func() { done <- tx.SetVolume(60) }()
+	select {
+	case r := <-done:
+		t.Fatalf("SetVolume ran during a lifecycle transition: %s", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+	tx.mu.Lock()
+	tx.cfg.PeerIP = "B"
+	tx.mu.Unlock()
+	tx.runPeer = "B" // the new run
+	tx.life.Unlock()
+	if r := <-done; !strings.Contains(r, "60") {
+		t.Fatalf("SetVolume: %s", r)
+	}
+	if rxB.cfg.VolumePct != 60 || rxA.cfg.VolumePct != 35 {
+		t.Fatalf("after the switch A=%d B=%d, want A=35 B=60", rxA.cfg.VolumePct, rxB.cfg.VolumePct)
 	}
 }

@@ -28,10 +28,11 @@ import (
 
 var linkCtlPort = 45002 // a var so tests can use a free port
 
-// OS seams, replaced in tests.
+// Seams, replaced in tests.
 var (
 	installKeyHook = setVolumeKeyHook
 	openOutput     = openLocalOutput
+	linkCtlTarget  = func(peer string) string { return net.JoinHostPort(peer, strconv.Itoa(linkCtlPort)) }
 )
 
 type volKey int
@@ -246,12 +247,16 @@ func (a *App) linkControlConn(ctx context.Context, c net.Conn) {
 // linkExchange sends one command on the control connection, dialing if needed.
 // sent reports whether any of the command may have reached the receiver.
 func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err error) {
+	if a.ctlConn != nil && a.ctlPeer != peer { // never send to a host other than the one asked for
+		a.ctlConn.Close()
+		a.ctlConn = nil
+	}
 	if a.ctlConn == nil {
-		c, err := net.DialTimeout("tcp4", net.JoinHostPort(peer, strconv.Itoa(linkCtlPort)), 1500*time.Millisecond)
+		c, err := net.DialTimeout("tcp4", linkCtlTarget(peer), 1500*time.Millisecond)
 		if err != nil {
 			return 0, false, false, err
 		}
-		a.ctlConn, a.ctlReader = c, bufio.NewReader(c)
+		a.ctlConn, a.ctlReader, a.ctlPeer = c, bufio.NewReader(c), peer
 	}
 	a.ctlConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 	var line string
@@ -429,7 +434,8 @@ type muteHold struct {
 	err   string          // last error, logged once
 }
 
-func (h *muteHold) step() {
+// step mutes the current default output, and reports whether it could.
+func (h *muteHold) step() error {
 	id, muted, err := h.out.defaultDevice()
 	if err == nil && !muted {
 		err = h.out.setMute(id, true)
@@ -439,7 +445,7 @@ func (h *muteHold) step() {
 			h.err = err.Error()
 			logf("event=local_output_hold_error error=%v", err)
 		}
-		return
+		return err
 	}
 	h.err = ""
 	if _, seen := h.prior[id]; !seen {
@@ -448,6 +454,7 @@ func (h *muteHold) step() {
 	if !muted {
 		logf("event=local_output_muted device=%s", id)
 	}
+	return nil
 }
 
 // release restores every device the hold touched to its state before the hold.
@@ -491,7 +498,10 @@ func (a *App) setMuteHold(on bool) error {
 		}
 		defer closeOut()
 		h := &muteHold{out: out, prior: map[string]bool{}}
-		h.step()
+		if err := h.step(); err != nil { // not ready until the output is actually muted
+			ready <- err
+			return
+		}
 		ready <- nil
 		logf("event=local_output_hold state=on")
 		t := time.NewTicker(muteHoldInterval)

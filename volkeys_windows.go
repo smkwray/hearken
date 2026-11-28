@@ -94,10 +94,12 @@ func setVolumeKeyHook(on bool, filter func(volKey, bool) bool) error {
 		if hookDone != nil {
 			// With the filter cleared the hook already passes every key on.
 			if r, _, err := procPostThreadMessage.Call(hookTID, wmQuit, 0, 0); r == 0 {
-				logf("event=volume_keys_stop_failed error=%v", err) // don't wait on a thread that cannot hear us
-			} else {
-				<-hookDone
+				// Keep ownership of the thread so a later call retries the stop
+				// instead of starting a second hook; with the filter cleared it
+				// already passes every key on.
+				return fmt.Errorf("stopping the keyboard hook: %v", err)
 			}
+			<-hookDone
 			hookDone = nil
 			logf("event=volume_keys state=off")
 		}
