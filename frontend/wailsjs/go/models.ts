@@ -11,6 +11,7 @@ export namespace main {
 	    volumePct: number;
 	    peerTimeoutMs: number;
 	    autoStart: boolean;
+	    volumeKeys: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Config(source);
@@ -28,6 +29,7 @@ export namespace main {
 	        this.volumePct = source["volumePct"];
 	        this.peerTimeoutMs = source["peerTimeoutMs"];
 	        this.autoStart = source["autoStart"];
+	        this.volumeKeys = source["volumeKeys"];
 	    }
 	}
 	export class PeerInfo {
@@ -66,6 +68,11 @@ export namespace main {
 	    peerTimeoutMs: number;
 	    volumePct: number;
 	    autoStart: boolean;
+	    linkVolume: boolean;
+	    linkRemote: boolean;
+	    linkReachable: boolean;
+	    volumeKeys: boolean;
+	    linkMuted: boolean;
 	    missingDeps: string[];
 	    note: string;
 	    role: string;
@@ -98,6 +105,11 @@ export namespace main {
 	        this.peerTimeoutMs = source["peerTimeoutMs"];
 	        this.volumePct = source["volumePct"];
 	        this.autoStart = source["autoStart"];
+	        this.linkVolume = source["linkVolume"];
+	        this.linkRemote = source["linkRemote"];
+	        this.linkReachable = source["linkReachable"];
+	        this.volumeKeys = source["volumeKeys"];
+	        this.linkMuted = source["linkMuted"];
 	        this.missingDeps = source["missingDeps"];
 	        this.note = source["note"];
 	        this.role = source["role"];

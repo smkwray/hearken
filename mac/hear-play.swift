@@ -17,6 +17,9 @@ final class AtomicCounter {
 
     func load() -> Int { Int(OSAtomicAdd64Barrier(0, storage)) }
     func add(_ amount: Int) { _ = OSAtomicAdd64Barrier(Int64(amount), storage) }
+    func store(_ value: Int) {
+        while !OSAtomicCompareAndSwap64Barrier(Int64(load()), Int64(value), storage) {}
+    }
 }
 
 func finish(_ message: String, status: Int32 = 1) -> Never {
@@ -132,6 +135,22 @@ guard let targetMs = Int(rawTarget), (50...240).contains(targetMs) else {
     finish("BRIDGE_PLAYOUT_MS must be between 50 and 240 ms")
 }
 let playout = Playout(targetMs: targetMs)
+// Link volume: the daemon changes it live with "gain <0..1>" lines on stdin.
+// The render callback ramps from its last gain to the new one across one
+// callback, so a change never clicks and nothing restarts.
+let liveGain = AtomicCounter() // link gain × 1e6, set from stdin
+liveGain.store(Int((gain * 1_000_000).rounded()))
+var renderGain = gain // owned by the render thread
+Thread.detachNewThread {
+    while let line = readLine() {
+        if line.hasPrefix("gain "), let g = Float(line.dropFirst(5)), (0...1).contains(g) {
+            liveGain.store(Int((g * 1_000_000).rounded()))
+            FileHandle.standardError.write(Data("gain=\(line.dropFirst(5))\n".utf8))
+        } else {
+            FileHandle.standardError.write(Data("ignored control line\n".utf8))
+        }
+    }
+}
 let engine = AVAudioEngine()
 let format = AVAudioFormat(standardFormatWithSampleRate: Double(Playout.rate), channels: 2)!
 let source = AVAudioSourceNode(format: format) { _, _, count, output in
@@ -142,12 +161,17 @@ let source = AVAudioSourceNode(format: format) { _, _, count, output in
         return kAudio_ParamError
     }
     playout.render(Int(count), left: left, right: right)
-    if gain != 1 {
-        for i in 0..<Int(count) {
-            left[i] *= gain
-            right[i] *= gain
+    let target = Float(liveGain.load()) / 1_000_000
+    let from = renderGain
+    if from != 1 || target != 1 {
+        let n = Int(count)
+        for i in 0..<n {
+            let g = from + (target - from) * Float(i + 1) / Float(n)
+            left[i] *= g
+            right[i] *= g
         }
     }
+    renderGain = target
     return noErr
 }
 engine.attach(source)

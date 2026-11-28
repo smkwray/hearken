@@ -46,6 +46,10 @@ export function SetVolume(arg1) {
   return window['go']['main']['App']['SetVolume'](arg1);
 }
 
+export function SetVolumeKeys(arg1) {
+  return window['go']['main']['App']['SetVolumeKeys'](arg1);
+}
+
 export function Start() {
   return window['go']['main']['App']['Start']();
 }

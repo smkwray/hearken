@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,13 +54,14 @@ type Config struct {
 	CaptureMs int    `json:"captureMs"`
 	RecvBufKB int    `json:"recvBufKB"` // legacy config field; retained for compatible config reads
 	PlayoutMs int    `json:"playoutMs"` // prebuffer for the receive-only Mac host
-	VolumePct int    `json:"volumePct"` // playback gain on THIS device, 0-100 (100 = unity)
+	VolumePct int    `json:"volumePct"` // playback gain on THIS device, 0-100 (100 = unity); the link volume on a receive-only host
 	// PeerTimeoutMs is how long a leg waits for bytes before declaring the link dead
 	// and letting the supervisor relaunch it. Too low and a leg with no peer connected
 	// restarts every few seconds forever; on macOS each restart opens a fresh AudioQueue
 	// against coreaudiod, which starves the capture leg feeding the peer.
 	PeerTimeoutMs int  `json:"peerTimeoutMs"`
 	AutoStart     bool `json:"autoStart"`
+	VolumeKeys    bool `json:"volumeKeys"` // a send-only client's volume keys drive the host's link volume while it streams
 }
 
 const defaultPlayoutMs = 140
@@ -71,7 +74,7 @@ func macPlayoutMs(ms int) int {
 }
 
 func defaultConfig() Config {
-	return Config{PeerIP: "", Role: "", Direction: "both", SndBufKB: 16, CaptureMs: 21, RecvBufKB: 16, PlayoutMs: defaultPlayoutMs, VolumePct: 100, PeerTimeoutMs: 8000, AutoStart: true}
+	return Config{PeerIP: "", Role: "", Direction: "both", SndBufKB: 16, CaptureMs: 21, RecvBufKB: 16, PlayoutMs: defaultPlayoutMs, VolumePct: 100, PeerTimeoutMs: 8000, AutoStart: true, VolumeKeys: true}
 }
 
 // peerTimeoutUs renders the link read timeout for ffmpeg's tcp: URL, in microseconds.
@@ -157,6 +160,18 @@ type App struct {
 	childLog    childLog // guarded by logMu
 	note        string
 	bridgeStart time.Time
+	linkMu      sync.Mutex
+	linkIn      io.Writer   // running player's stdin, for live link gain (guarded by linkMu)
+	saveTimer   *time.Timer // coalesces key-driven config saves (guarded by linkMu)
+	linkUp      atomic.Bool // the capture helper holds a connection to the peer
+	linkMuted   bool        // link mute: owned by the receiver, mirrored by the sender (guarded by mu; not persisted)
+	remotePct   int         // sender: the receiver's link volume as last reported (guarded by mu)
+	ctlMu       sync.Mutex
+	ctlConn     net.Conn // sender: link-control connection to the receiver (guarded by ctlMu)
+	ctlReader   *bufio.Reader
+	ctlOK       atomic.Bool // sender: the receiver answered the last link-control command
+	keyCh       chan volKey
+	keyOnce     sync.Once
 	daemon      string       // "" = run the bridge locally (daemon mode); non-"" = proxy to that URL (window mode)
 	hc          *http.Client // window mode HTTP client
 }
@@ -466,6 +481,11 @@ type Status struct {
 	PeerTimeoutMs   int      `json:"peerTimeoutMs"`
 	VolumePct       int      `json:"volumePct"`
 	AutoStart       bool     `json:"autoStart"`
+	LinkVolume      bool     `json:"linkVolume"`    // the Volume slider is the link volume
+	LinkRemote      bool     `json:"linkRemote"`    // ...held by the peer this device sends to
+	LinkReachable   bool     `json:"linkReachable"` // ...and that peer answers link control
+	VolumeKeys      bool     `json:"volumeKeys"`
+	LinkMuted       bool     `json:"linkMuted"`
 	MissingDeps     []string `json:"missingDeps"`
 	Note            string   `json:"note"`
 	Role            string   `json:"role"`            // resolved: "host" (listens) | "client" (dials)
@@ -491,6 +511,8 @@ func (a *App) GetStatus() Status {
 	cfg := a.cfg
 	active := a.active
 	note := a.note
+	muted := a.linkMuted
+	remotePct := a.remotePct
 	a.mu.Unlock()
 
 	s := Status{
@@ -498,7 +520,15 @@ func (a *App) GetStatus() Status {
 		Direction: cfg.Direction, SndBufKB: cfg.SndBufKB, CaptureMs: cfg.CaptureMs,
 		RecvBufKB: cfg.RecvBufKB, PlayoutMs: cfg.PlayoutMs, VolumePct: cfg.VolumePct,
 		PeerTimeoutMs: peerTimeoutUs(cfg) / 1000, AutoStart: cfg.AutoStart,
+		LinkVolume: receiveOnlyMacHost(cfg) || remoteLinkVolume(cfg), LinkRemote: remoteLinkVolume(cfg),
+		VolumeKeys: cfg.VolumeKeys, LinkMuted: muted,
 		MissingDeps: checkDeps(cfg), Note: note,
+	}
+	if s.LinkRemote {
+		s.LinkReachable = active && a.ctlOK.Load()
+		if s.LinkReachable {
+			s.VolumePct = remotePct
+		}
 	}
 	s.Role = roleName(cfg)
 	s.RoleMode = cfg.Role
@@ -814,9 +844,18 @@ func (a *App) Start() string {
 		a.wg.Add(1)
 		go a.supervise(ctx, r, cfg)
 	}
+	if receiveOnlyMacHost(cfg) {
+		a.wg.Add(1)
+		go a.serveLinkControl(ctx, linkCtlAddr())
+	}
+	if remoteLinkVolume(cfg) {
+		a.wg.Add(1)
+		go a.pollLinkVolume(ctx, cfg.PeerIP)
+	}
 	a.mu.Lock()
 	a.note = "running"
 	a.mu.Unlock()
+	a.syncVolumeKeys()
 	return "Started (" + cfg.Direction + ")"
 }
 
@@ -828,6 +867,7 @@ func (a *App) Stop() string {
 	a.active = false
 	a.note = "stopped"
 	a.mu.Unlock()
+	a.syncVolumeKeys()
 	if c != nil {
 		c()
 	}
@@ -862,10 +902,13 @@ func (a *App) writeChildLine(bridgeStart time.Time, r role, generation, pid int,
 		pid, generation, streamID, source, strconv.Quote(line))
 }
 
-func (a *App) pumpChildLines(bridgeStart time.Time, r role, generation, pid int, streamID, source string, scanner *bufio.Scanner, done *sync.WaitGroup) {
+func (a *App) pumpChildLines(bridgeStart time.Time, r role, generation, pid int, streamID, source string, scanner *bufio.Scanner, onLine func(string), done *sync.WaitGroup) {
 	defer done.Done()
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
+		if onLine != nil {
+			onLine(scanner.Text())
+		}
 		a.writeChildLine(bridgeStart, r, generation, pid, streamID, source, scanner.Text())
 	}
 	if err := scanner.Err(); err != nil {
@@ -903,7 +946,8 @@ func pathType(peer string) string {
 	}
 }
 
-func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, generation int, peer string) error {
+// liveGain gives the child a stdin pipe for live link gain.
+func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, generation int, peer string, liveGain bool) error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
@@ -911,6 +955,20 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return fmt.Errorf("stderr pipe: %w", err)
+	}
+	var onLine func(string)
+	if r == roleClientCapDial { // the capture helper reports when it holds the peer
+		onLine = a.noteCaptureLine
+		defer a.linkUp.Store(false)
+	}
+	if liveGain {
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return fmt.Errorf("stdin pipe: %w", err)
+		}
+		defer a.setLinkIn(nil)
+		defer stdin.Close()
+		a.setLinkIn(stdin)
 	}
 	if err := a.openChildLog(logPath); err != nil {
 		return fmt.Errorf("open child log: %w", err)
@@ -927,8 +985,8 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 	streamID := fmt.Sprintf("%s-%d-%d", r.label(), generation, time.Now().UnixNano())
 	var pumps sync.WaitGroup
 	pumps.Add(2)
-	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stdout", bufio.NewScanner(stdout), &pumps)
-	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stderr", bufio.NewScanner(stderr), &pumps)
+	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stdout", bufio.NewScanner(stdout), onLine, &pumps)
+	go a.pumpChildLines(bridgeStart, r, generation, pid, streamID, "stderr", bufio.NewScanner(stderr), onLine, &pumps)
 	a.writeChildLine(bridgeStart, r, generation, pid, streamID, "supervisor", "event=child_started")
 	if peer != "" {
 		a.writeChildLine(bridgeStart, r, generation, pid, streamID, "supervisor", "event=path path="+pathType(peer)+" peer="+peer)
@@ -975,7 +1033,7 @@ func (a *App) supervise(ctx context.Context, r role, cfg Config) {
 		d, _ := os.UserConfigDir()
 		lp := filepath.Join(d, "hearken", "hearken.log")
 		started := time.Now()
-		err := a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP)
+		err := a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP, r == roleHostPlayServe && receiveOnlyMacHost(cfg))
 		logf("supervise role=%s generation=%d exited after %v err=%v", r.label(), generation, time.Since(started).Round(time.Millisecond), err)
 		if ctx.Err() != nil {
 			return
@@ -1039,8 +1097,11 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 				if addr == "" {
 					addr = "0.0.0.0"
 				}
+				a.mu.Lock()
+				gain := playGain(cfg, a.linkMuted)
+				a.mu.Unlock()
 				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), addr,
-					strconv.Itoa(talkPort), strconv.Itoa(peerTimeoutUs(cfg)/1000), gainArg(cfg))
+					strconv.Itoa(talkPort), strconv.Itoa(peerTimeoutUs(cfg)/1000), gain)
 				cmd.Env = append(os.Environ(), fmt.Sprintf("BRIDGE_PLAYOUT_MS=%d", macPlayoutMs(cfg.PlayoutMs)))
 				return cmd, true
 			}
@@ -1228,24 +1289,46 @@ func (a *App) ApplyParams(sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs int
 	return a.restart()
 }
 
-// SetVolume sets this device's playback gain (0-100) and restarts the bridge.
+// SetVolume sets the volume (0-100). Where it is the link volume it applies live
+// and unmutes: on the receiving host directly, on a send-only client by asking
+// the host. Otherwise it is playback gain, which the players take at launch, so
+// the bridge restarts.
 func (a *App) SetVolume(pct int) string {
 	if a.daemon != "" {
 		var r string
 		json.Unmarshal(a.rpc("SetVolume", pct), &r)
 		return r
 	}
+	pct = min(100, max(0, pct))
 	a.mu.Lock()
-	if pct < 0 {
-		pct = 0
+	cfg := a.cfg
+	a.mu.Unlock()
+	cmd := "set " + strconv.Itoa(pct)
+	switch {
+	case remoteLinkVolume(cfg):
+		if _, _, err := a.linkCommand(cfg.PeerIP, cmd); err != nil {
+			return "The " + peerName() + " is not answering; link volume unchanged."
+		}
+		return fmt.Sprintf("Link volume %d%%", pct)
+	case receiveOnlyMacHost(cfg):
+		a.adjustLink(cmd)
+		a.mu.Lock()
+		a.saveConfig()
+		a.mu.Unlock()
+		return fmt.Sprintf("Link volume %d%%", pct)
 	}
-	if pct > 100 {
-		pct = 100
-	}
+	a.mu.Lock()
 	a.cfg.VolumePct = pct
 	a.saveConfig()
 	a.mu.Unlock()
 	return a.restart()
+}
+
+func peerName() string {
+	if runtime.GOOS == "darwin" {
+		return "Windows machine"
+	}
+	return "Mac"
 }
 
 func (a *App) SetAutoStart(on bool) string {

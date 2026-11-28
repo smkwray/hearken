@@ -24,6 +24,8 @@ export function SetRole(arg1:string):Promise<string>;
 
 export function SetVolume(arg1:number):Promise<string>;
 
+export function SetVolumeKeys(arg1:boolean):Promise<string>;
+
 export function Start():Promise<string>;
 
 export function Stop():Promise<string>;

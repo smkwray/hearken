@@ -24,7 +24,7 @@ func TestRunChildWithTelemetryLabelsBothStreams(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=TestTelemetryHelperProcess")
 	cmd.Env = append(os.Environ(), "HEARKEN_TEST_CHILD=1")
 	logPath := filepath.Join(t.TempDir(), "hearken.log")
-	if err := a.runChildWithTelemetry(cmd, logPath, roleClientPlayDial, 3, ""); err != nil {
+	if err := a.runChildWithTelemetry(cmd, logPath, roleClientPlayDial, 3, "", false); err != nil {
 		t.Fatalf("run child: %v", err)
 	}
 	b, err := os.ReadFile(logPath)

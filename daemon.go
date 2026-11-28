@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -98,6 +99,8 @@ func (a *App) dispatch(m string, args []json.RawMessage) any {
 		return a.DiscoverPeers()
 	case "SetAutoStart":
 		return a.SetAutoStart(b(0))
+	case "SetVolumeKeys":
+		return a.SetVolumeKeys(b(0))
 	}
 	return nil
 }
@@ -160,9 +163,19 @@ func runTray(app *App) {
 						t = "Streaming · waiting for peer"
 					}
 				}
+				tip := "hearken"
+				if s.Active && s.LinkVolume && (!s.LinkRemote || s.LinkReachable) {
+					link := fmt.Sprintf("link %d%%", s.VolumePct)
+					if s.LinkMuted {
+						link = "link muted"
+					}
+					t += " · " + link
+					tip += " · " + link
+				}
 				if t != prev {
 					prev = t
 					mStatus.SetTitle(t)
+					systray.SetTooltip(tip)
 				}
 				time.Sleep(2 * time.Second)
 			}

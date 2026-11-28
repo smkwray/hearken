@@ -110,7 +110,7 @@ input[type=range]:disabled::-webkit-slider-thumb { background: var(--na); cursor
 .power.on .dot { background: #06231f; box-shadow: 0 0 6px rgba(0,0,0,.3); }
 
 /* checkbox */
-.chk { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.chk:not([hidden]) { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; cursor: pointer; }
 .chk input { accent-color: var(--accent); }
 
 /* status line */

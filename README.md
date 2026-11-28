@@ -40,6 +40,8 @@ The prebuilt apps on the [Releases](https://github.com/smkwray/hearken/releases)
 
 When the Mac sends audio, hearken switches its output to a multi-output device named Bridge Out, which plays through your current output and feeds BlackHole for capture. Windows audio plays on the Mac's selected output with **Client→Host**, and on its built-in headphones or speakers with **Both**. Windows playback follows the default output device, including Bluetooth headphones that connect later.
 
+With **Client→Host**, the Mac's slider is the **Link volume**: how loud the Windows audio plays on the Mac. It changes at once, without restarting the stream. The Windows window shows and sets the same value. While the stream is connected, the Windows volume keys step the link volume, and mute toggles it, instead of the Windows speaker volume. The Mac's own keys still set its output volume. Both tray menus show the current link volume. To keep the Windows volume keys for the Windows speakers, turn off "Volume keys control the link while streaming". When the Mac is not answering, the keys work as usual. Link control uses TCP port 45002 on the Mac, on the same address as port 45001.
+
 For **Client→Host** on a Mac, quit hearken, edit `playoutMs` in
 `~/Library/Application Support/hearken/config.json`, and reopen hearken.
 It defaults to 140 ms and accepts 50–240 ms. A higher value tolerates more jitter and adds delay.
@@ -48,7 +50,7 @@ It defaults to 140 ms and accepts 50–240 ms. A higher value tolerates more jit
 
 Port 45000 carries the host's audio and port 45001 carries the client's, as 48 kHz 16-bit stereo. Over Tailscale, use the host's `100.x` address. On a plain LAN, use its LAN address and allow both ports through the Mac's firewall.
 
-When a Mac host only receives audio (**Client→Host**), setting `HEARKEN_PLAY_BIND_IP` to one of its IPv4 addresses, such as its Tailscale address, makes port 45001 listen only there. Add it under `EnvironmentVariables` in `~/Library/LaunchAgents/com.hearken.daemon.plist`; the install script rewrites that file when run again. In the other directions both ports listen on all interfaces.
+When a Mac host only receives audio (**Client→Host**), setting `HEARKEN_PLAY_BIND_IP` to one of its IPv4 addresses, such as its Tailscale address, makes ports 45001 and 45002 listen only there. Add it under `EnvironmentVariables` in `~/Library/LaunchAgents/com.hearken.daemon.plist`; the install script rewrites that file when run again. In the other directions both ports listen on all interfaces.
 
 ## Limitations
 

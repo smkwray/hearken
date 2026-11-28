@@ -1,5 +1,5 @@
 import './style.css';
-import { GetStatus, SetPeerIP, SetDirection, SetRole, SetVolume, ApplyParams, Toggle, Verify, MarkGlitch, SetAutoStart, DiscoverPeers } from '../wailsjs/go/main/App';
+import { GetStatus, SetPeerIP, SetDirection, SetRole, SetVolume, ApplyParams, Toggle, Verify, MarkGlitch, SetAutoStart, SetVolumeKeys, DiscoverPeers } from '../wailsjs/go/main/App';
 
 const app = document.querySelector('#app');
 app.innerHTML = `
@@ -36,7 +36,7 @@ app.innerHTML = `
       <button data-dir="both">Both</button>
     </div>
 
-    <label class="slider vol"><span class="lbl">Volume</span><input type="range" id="vol" min="0" max="100" step="5"><span class="val" id="vol-v"></span></label>
+    <label class="slider vol"><span class="lbl" id="vol-l">Volume</span><input type="range" id="vol" min="0" max="100" step="5"><span class="val" id="vol-v"></span></label>
 
     <div class="pills">
       <div class="pill" id="p-bh"><i></i><span>BlackHole</span></div>
@@ -60,6 +60,7 @@ app.innerHTML = `
     </div>
 
     <label class="chk"><input type="checkbox" id="autostart"> Start bridge automatically on launch</label>
+    <label class="chk" id="volkeys-row" hidden title="While streaming, this machine's volume keys change the link volume on the receiving machine instead of this machine's speakers. The receiving machine's own keys still control its output."><input type="checkbox" id="volkeys"> Volume keys control the link while streaming</label>
     <div class="statusline" id="msg">…</div>
   </div>
 `;
@@ -136,9 +137,22 @@ async function refresh() {
   $('cap').closest('.slider').classList.toggle('disabled', isWin);
   $('peert').closest('.slider').classList.toggle('disabled', isWin);
   $('autostart').checked = !!s.autoStart;
+  $('volkeys-row').hidden = !(s.linkRemote && isWin);
+  $('volkeys').checked = !!s.volumeKeys;
 
   if (!touched) { $('snd').value = s.sndBufKB; $('cap').value = s.captureMs; $('peert').value = s.peerTimeoutMs; sv(); }
-  if ($('vol') !== document.activeElement) { $('vol').value = s.volumePct; $('vol-v').textContent = s.volumePct + '%'; }
+  // The link volume lives on the receiving host. A sending client shows and sets
+  // the host's value, and greys the slider while the host is not answering.
+  const volAway = s.linkRemote && !s.linkReachable;
+  $('vol-l').textContent = s.linkVolume ? 'Link volume' : 'Volume';
+  $('vol').disabled = volAway;
+  $('vol').closest('.slider').classList.toggle('disabled', volAway);
+  $('vol-v').classList.toggle('elsewhere', volAway);
+  if (volAway) $('vol-v').textContent = s.active ? (s.peer || 'peer') + ' not answering' : 'set on ' + (s.peer || 'the peer');
+  else if ($('vol') !== document.activeElement) {
+    $('vol').value = s.volumePct;
+    $('vol-v').textContent = s.linkVolume && s.linkMuted ? 'muted' : s.volumePct + '%';
+  }
 
   // A grayed slider is the OTHER machine's lever — show where to set it instead of a stale value.
   const peerName = s.peer || 'the peer';
@@ -181,6 +195,7 @@ $('mark').addEventListener('click', async () => { msg(await MarkGlitch()); });
 // The fourth argument is playoutMs. Pass 0 to preserve the saved value.
 $('apply').addEventListener('click', async () => { msg('applying…'); const r = await ApplyParams(parseInt($('snd').value), parseInt($('cap').value), 16, 0, parseInt($('peert').value)); touched = false; msg(r); setTimeout(refresh, 800); });
 $('autostart').addEventListener('change', async () => { await SetAutoStart($('autostart').checked); });
+$('volkeys').addEventListener('change', async () => { msg(await SetVolumeKeys($('volkeys').checked)); });
 $('vol').addEventListener('input', () => { $('vol-v').textContent = $('vol').value + '%'; });
 $('vol').addEventListener('change', async () => { msg('volume ' + $('vol').value + '%…'); msg(await SetVolume(parseInt($('vol').value))); setTimeout(refresh, 700); });
 
