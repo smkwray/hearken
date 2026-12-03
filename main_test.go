@@ -11,6 +11,11 @@ import (
 // debounced config save) can write a real installation's config. Per-test
 // overrides restore to this directory, never to the real one.
 func TestMain(m *testing.M) {
+	maybeRunAudioHelper()
+	if fixtureDir := os.Getenv("HEARKEN_CRASH_DIR"); fixtureDir != "" {
+		os.Setenv("HOME", fixtureDir)
+		os.Exit(m.Run())
+	}
 	dir, err := os.MkdirTemp("", "hearken-test-config-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

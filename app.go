@@ -180,6 +180,7 @@ type App struct {
 	migrationNote        string
 	networkIssues        map[string]string
 	runNetwork           linkPolicy
+	daemonLock           *os.File
 	runSocketDir         string // private playback endpoint, owned by the bridge lifecycle
 	listening, streaming [4]bool
 
@@ -1128,6 +1129,18 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 	return err
 }
 
+func (a *App) runAudioChild(ctx context.Context, cmd *exec.Cmd, logPath string, r role, generation int, peer string, liveGain bool) error {
+	if a.daemonLock != nil {
+		watched, cleanup, err := guardAudioHelper(ctx, a.daemonLock, cmd)
+		if err != nil {
+			return fmt.Errorf("could not guard the audio helper: %w", err)
+		}
+		defer cleanup()
+		cmd = watched
+	}
+	return a.runChildWithTelemetry(cmd, logPath, r, generation, peer, liveGain)
+}
+
 // supervise runs one role's child, restarting it if it exits while active.
 //
 // The wait between relaunches grows while the child keeps dying fast and resets once
@@ -1177,7 +1190,7 @@ func (a *App) supervise(ctx context.Context, path audioPath, cfg Config) {
 		d, _ := os.UserConfigDir()
 		lp := filepath.Join(d, "hearken", "hearken.log")
 		started := time.Now()
-		err = a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP, takesLiveGain(r, cfg))
+		err = a.runAudioChild(ctx, cmd, lp, r, generation, cfg.PeerIP, takesLiveGain(r, cfg))
 		logf("supervise role=%s generation=%d exited after %v err=%v", r.label(), generation, time.Since(started).Round(time.Millisecond), err)
 		if ctx.Err() != nil {
 			return
@@ -1370,18 +1383,12 @@ func (a *App) ensureBridgeOut() {
 	}
 }
 
-// disableLegacyServices stops the old Windows scheduled task and sweeps orphaned
-// children so they don't double-bind the ports against the app-managed children.
+// disableLegacyServices stops the old Windows task and its helpers.
 func (a *App) disableLegacyServices() {
-	if runtime.GOOS == "darwin" {
-		// sweep orphaned bridge children from a previously crashed/killed daemon
-		run(3*time.Second, "pkill", "-f", "hear-capture "+strconv.Itoa(hearPort))
-		run(3*time.Second, "pkill", "-f", fmt.Sprintf("tcp://0.0.0.0:%d", talkPort)) // note: arg is a regex; keep it metachar-free
-	} else {
+	if runtime.GOOS == "windows" {
 		run(8*time.Second, "schtasks", "/End", "/TN", "HearMac")
 		run(8*time.Second, "schtasks", "/Change", "/TN", "HearMac", "/DISABLE")
 		run(5*time.Second, "taskkill", "/IM", "ffplay.exe", "/F")
-		// sweep orphaned bridge children from a previously crashed/killed daemon
 		run(5*time.Second, "taskkill", "/IM", "play.exe", "/F")
 		run(5*time.Second, "taskkill", "/IM", "capture.exe", "/F")
 	}

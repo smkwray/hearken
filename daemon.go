@@ -27,7 +27,7 @@ func runDaemon() {
 		return
 	}
 	defer lock.Close()
-	acquired, err := lockControlFile(lock)
+	acquired, err := acquireDaemonLock(lock)
 	if err != nil {
 		logf("daemon lock: %v", err)
 		return
@@ -44,6 +44,7 @@ func runDaemon() {
 	defer ln.Close()
 	defer os.Remove(controlPath())
 	app := NewApp()
+	app.daemonLock = lock
 	go app.serveControl(ln, endpoint.Token)
 	app.autoStart()
 	runTray(app) // blocks on the main thread (required for the menubar)
