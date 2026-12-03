@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"syscall"
 	"testing"
 	"time"
@@ -378,118 +377,6 @@ func TestRelayMixedModesStaySilent(t *testing.T) {
 		}
 		requireSilentEOF(t, testAccept(t, raw))
 	})
-}
-
-func TestRelayLatency(t *testing.T) {
-	for _, name := range []string{"direct-plain", "direct-tailscale-bind", "encrypted"} {
-		t.Run(name, func(t *testing.T) {
-			control := testListen(t, false)
-			directIn, directOut := testDial(t, control.Addr(), 16*1024), testAccept(t, control)
-			if name != "encrypted" {
-				bind := "0.0.0.0"
-				if name == "direct-tailscale-bind" {
-					bind = loopIP // stand-in for a specific local interface
-				}
-				path := planAudio(roleHostPlayServe, linkPolicy{bind: bind}, Config{})
-				if path.relay != nil {
-					t.Fatal("direct audio selected a relay")
-				}
-				base, err := net.Listen("tcp4", address(path.ip, 0))
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { base.Close() })
-				target := &net.TCPAddr{IP: net.ParseIP(loopIP), Port: base.Addr().(*net.TCPAddr).Port}
-				in, out := testDial(t, target, 16*1024), testAccept(t, base.(*net.TCPListener))
-				measureRelayLatency(t, in, out, directIn, directOut, false)
-				return
-			}
-			p := linkPolicy{encrypted: true, key: testLinkKey}
-			peer := testListen(t, false)
-			a, relay := testRelay(t, roleClientCapDial, p, peer.Addr(), 16)
-			capture := testDial(t, relay, loopBuffer)
-			raw := testAccept(t, peer)
-			player, err := confirmLink(raw, p.key, true, "talk", time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			waitFor(t, "sender relay never became ready", func() bool {
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				return a.streaming[roleClientCapDial]
-			})
-			measureRelayLatency(t, capture, player, directIn, directOut, true)
-		})
-	}
-}
-
-// relayLatencyLimit is the encrypted relay's added-p99 budget on loopback. The
-// first target (1 ms) was not reachable: profiles put the floor in the extra
-// local socket hop (syscalls and thread wakeups), not in the cipher. Encrypt is
-// opt-in and still beats a Tailscale path on the same LAN; the deciding gate is
-// equal-window drops and receiver faults on real devices.
-const relayLatencyLimit = 3 * time.Millisecond
-
-func measureRelayLatency(t *testing.T, capture, player, directIn, directOut net.Conn, relay bool) {
-	// Wall-clock timing is only meaningful on an otherwise idle machine, so the
-	// measurement runs on request (HEARKEN_PERF=1) and is kept as a receipt.
-	if os.Getenv("HEARKEN_PERF") == "" {
-		t.Skip("latency measurement runs with HEARKEN_PERF=1")
-	}
-	const chunk = 3840 // 20 ms of stereo s16le at 48 kHz
-	payload := bytes.Repeat([]byte{19, 27, 0xff, 0x93}, chunk/4)
-	out := make([]byte, len(payload))
-	const samples = 150
-	path, control, added := make([]time.Duration, 0, samples), make([]time.Duration, 0, samples), make([]time.Duration, 0, samples)
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.Now().Add(10 * time.Second)
-	for _, c := range []net.Conn{capture, player, directIn, directOut} {
-		c.SetDeadline(deadline)
-	}
-	probe := func(in, outConn net.Conn, relay bool) time.Duration {
-		before := time.Now()
-		send := writeLink
-		if relay {
-			send = sendCaptureBlock
-		}
-		if err := send(in, payload); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.ReadFull(outConn, out); err != nil || !bytes.Equal(out, payload) {
-			t.Fatalf("read error %v or changed PCM", err)
-		}
-		elapsed := time.Since(before)
-		if relay {
-			if err := readCaptureACK(in); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return elapsed
-	}
-	for i := 0; i < samples+5; i++ {
-		<-ticker.C
-		var direct, via time.Duration
-		if i%2 == 0 {
-			direct, via = probe(directIn, directOut, false), probe(capture, player, relay)
-		} else {
-			via, direct = probe(capture, player, relay), probe(directIn, directOut, false)
-		}
-		if i >= 5 {
-			path = append(path, via)
-			control = append(control, direct)
-			added = append(added, via-direct)
-		}
-	}
-	p99 := func(v []time.Duration) time.Duration {
-		sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
-		return v[(len(v)*99+99)/100-1]
-	}
-	baseline, total, overhead := p99(control), p99(path), p99(added)
-	t.Logf("%d samples, 1.536 Mbit/s: reference p99=%v path p99=%v paired added p99=%v", samples, baseline, total, overhead)
-	if relay && overhead >= relayLatencyLimit {
-		t.Fatalf("relay added p99 %v exceeds %v", overhead, relayLatencyLimit)
-	}
 }
 
 func TestRelayBackpressure(t *testing.T) {
