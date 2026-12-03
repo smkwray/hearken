@@ -14,13 +14,21 @@ import (
 const (
 	relayLatencyLimit = 3 * time.Millisecond
 	relayCPULimit     = 3.0 // percentage points of one core
-	relayPerfSamples  = 150
+	relayPerfSamples  = 500
+	relayCPUSamples   = 150
 	relayPerfInterval = 20 * time.Millisecond
 )
 
 type perfPath struct {
-	in, out net.Conn
-	capture bool
+	in, out  net.Conn
+	capture  bool
+	received <-chan perfArrival
+}
+
+type perfArrival struct {
+	at    time.Time
+	valid bool
+	err   error
 }
 
 // Each path spans the writer and the actual reader, including the relay's
@@ -58,10 +66,38 @@ func measureRelay(t *testing.T, relay perfPath) {
 	direct := perfPath{in: testDial(t, reference.Addr(), 16*1024), out: testAccept(t, reference)}
 	const chunk = 3840
 	payload := bytes.Repeat([]byte{19, 27, 0xff, 0x93}, chunk/4)
-	output := make([]byte, chunk)
 	captureBlock := make([]byte, chunk+2)
 	binary.BigEndian.PutUint16(captureBlock[:2], chunk)
 	copy(captureBlock[2:], payload)
+	// A live player's worker is already waiting on its socket when capture
+	// writes. Timestamp at that reader, before waking the measurement driver.
+	startReader := func(c net.Conn) <-chan perfArrival {
+		received := make(chan perfArrival, 1)
+		stop, done := make(chan struct{}), make(chan struct{})
+		t.Cleanup(func() {
+			close(stop)
+			c.Close()
+			<-done
+		})
+		go func() {
+			defer close(done)
+			output := make([]byte, chunk)
+			for {
+				_, err := io.ReadFull(c, output)
+				arrival := perfArrival{at: time.Now(), valid: bytes.Equal(output, payload), err: err}
+				select {
+				case received <- arrival:
+				case <-stop:
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		return received
+	}
+	direct.received, relay.received = startReader(direct.out), startReader(relay.out)
 	probe := func(path perfPath) time.Duration {
 		t.Helper()
 		wire := payload
@@ -72,16 +108,16 @@ func measureRelay(t *testing.T, relay perfPath) {
 		if err := writeLink(path.in, wire); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.ReadFull(path.out, output); err != nil || !bytes.Equal(output, payload) {
-			t.Fatalf("read error %v or changed PCM", err)
+		arrival := <-path.received
+		if arrival.err != nil || !arrival.valid {
+			t.Fatalf("read error %v or changed PCM", arrival.err)
 		}
-		elapsed := time.Since(start)
 		if path.capture {
 			if err := readCaptureACK(path.in); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return elapsed
+		return arrival.at.Sub(start)
 	}
 	// Use separate exclusive windows at the same rate for measured CPU.
 	cpu := func(path perfPath) float64 {
@@ -91,7 +127,7 @@ func measureRelay(t *testing.T, relay perfPath) {
 		defer ticker.Stop()
 		before := time.Now()
 		start := relayCPUTime(t)
-		for range relayPerfSamples {
+		for range relayCPUSamples {
 			<-ticker.C
 			probe(path)
 		}
@@ -101,7 +137,7 @@ func measureRelay(t *testing.T, relay perfPath) {
 	// A receiving relay measures inactivity on its public socket. Keep its
 	// idle interval below that timeout while sampling the direct baseline.
 	for _, conn := range []net.Conn{direct.in, direct.out, relay.in, relay.out} {
-		if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -130,8 +166,8 @@ func measureRelay(t *testing.T, relay perfPath) {
 		return samples[(len(samples)*99+99)/100-1]
 	}
 	overhead, cpuDelta := p99(added), relayCPU-directCPU
-	t.Logf("%d samples at 1.536 Mbit/s: direct p99=%.3f ms, relay p99=%.3f ms, paired added p99=%.3f ms; CPU direct=%.3f%%, relay=%.3f%%, added=%.3f points",
-		relayPerfSamples, float64(p99(ref))/float64(time.Millisecond), float64(p99(path))/float64(time.Millisecond),
+	t.Logf("%d latency samples and %d samples per CPU window at 1.536 Mbit/s: direct p99=%.3f ms, relay p99=%.3f ms, paired added p99=%.3f ms; CPU direct=%.3f%%, relay=%.3f%%, added=%.3f points",
+		relayPerfSamples, relayCPUSamples, float64(p99(ref))/float64(time.Millisecond), float64(p99(path))/float64(time.Millisecond),
 		float64(overhead)/float64(time.Millisecond), directCPU, relayCPU, cpuDelta)
 	if overhead > relayLatencyLimit {
 		t.Errorf("relay added p99 %v exceeds %v", overhead, relayLatencyLimit)
