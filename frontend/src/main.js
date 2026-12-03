@@ -26,6 +26,7 @@ app.innerHTML = `
       <div class="network-row">
         <label for="network">Network</label>
         <select id="network" disabled>
+          <option value="choose" disabled hidden>Choose a network</option>
           <option value="tailscale">Tailscale</option>
           <option value="local">Local network</option>
         </select>

@@ -19,6 +19,8 @@ import (
 const (
 	modeTailscale = "tailscale"
 	modeLAN       = "local"
+	modeRequired  = "choose"
+	chooseNetwork = "The previous bind address requires a network choice. Choose Tailscale or Local network."
 )
 
 var (
@@ -174,7 +176,15 @@ func readConfig(path string) (Config, string, error) {
 		if c.NetworkMode == modeTailscale {
 			note = "Network set to Tailscale for the existing peer address."
 		}
-	case modeLAN, modeTailscale:
+		if bind := os.Getenv("HEARKEN_PLAY_BIND_IP"); bind != "" && bind != "0.0.0.0" {
+			if tailscaleAddress(bind) && bind == deviceTailscaleIP() {
+				c.NetworkMode = modeTailscale
+				note = "Network set to Tailscale for the existing bind address."
+			} else {
+				c.NetworkMode, note = modeRequired, ""
+			}
+		}
+	case modeLAN, modeTailscale, modeRequired:
 	default:
 		return c, "", errors.New("invalid network mode")
 	}
@@ -324,6 +334,8 @@ func planLink(c Config) (linkPolicy, error) {
 			return p, errors.New("Set the host's Tailscale IPv4 address.")
 		}
 	case modeLAN:
+	case modeRequired:
+		return p, errors.New(chooseNetwork)
 	default:
 		return p, fmt.Errorf("Invalid network mode %q.", c.NetworkMode)
 	}

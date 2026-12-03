@@ -537,6 +537,9 @@ func (a *App) GetStatus() Status {
 	remotePct := a.remotePct
 	issue := a.takeoverIssue
 	networkIssue, migrationNote := a.configIssue, a.migrationNote
+	if cfg.NetworkMode == modeRequired && networkIssue == "" {
+		networkIssue = chooseNetwork
+	}
 	for _, channel := range []string{"start", "host-cap-serve", "host-play-serve", "client-play-dial", "client-cap-dial", "control"} {
 		if networkIssue == "" {
 			networkIssue = a.networkIssues[channel]

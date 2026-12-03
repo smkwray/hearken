@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -116,6 +117,47 @@ func TestNetworkConfigMigration(t *testing.T) {
 		if a := NewApp(); a.migrationNote != "" {
 			t.Fatal("migration note repeated after reopening the persisted configuration")
 		}
+	}
+}
+
+func TestLegacyPlaybackBindMigration(t *testing.T) {
+	old := deviceTailscaleIP
+	t.Cleanup(func() { deviceTailscaleIP = old })
+	for _, tc := range []struct{ name, bind, assigned, mode string }{
+		{"matching", "100.64.0.1", "100.64.0.1", modeTailscale},
+		{"tunnel down", "100.64.0.1", "", modeRequired},
+		{"other interface", "192.0.2.1", "100.64.0.1", modeRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateConfig(t)
+			t.Setenv("HEARKEN_PLAY_BIND_IP", tc.bind)
+			deviceTailscaleIP = func() string { return tc.assigned }
+			if err := os.MkdirAll(filepath.Dir(configPath()), 0700); err != nil {
+				t.Fatal(err)
+			}
+			legacy := []byte(`{"peerIP":"","role":"host","direction":"clientToHost"}`)
+			if err := os.WriteFile(configPath(), legacy, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a := NewApp()
+			if a.cfg.NetworkMode != tc.mode || a.cfg.Encrypt {
+				t.Fatalf("migration selected %+v, want %s without encryption", a.cfg, tc.mode)
+			}
+			if tc.mode == modeTailscale {
+				if p, err := planLink(a.cfg); err != nil || p.bind != tc.bind {
+					t.Fatalf("legacy bind was lost: %s, %v", p.bind, err)
+				}
+				return
+			}
+			t.Setenv("HEARKEN_PLAY_BIND_IP", "")
+			a = NewApp()
+			if r := a.Start(); r != chooseNetwork || a.active || a.GetStatus().NetworkIssue != chooseNetwork {
+				t.Fatalf("Start did not block for a network choice: %q", r)
+			}
+			if r := a.SetNetwork(modeLAN, false); r != "saved" || NewApp().cfg.NetworkMode != modeLAN {
+				t.Fatalf("explicit choice failed: %q", r)
+			}
+		})
 	}
 }
 
