@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using NAudio.Wave;
@@ -17,9 +18,9 @@ namespace AudioBridge {
   // bound + un-muted (WaveOutEvent/WAVE_MAPPER produced NO render session in this
   // windowless/scheduled-task context => silent "Playing"). [STAThread] + rooted
   // notification callback + reopen on device/session change.
-  // Usage: play.exe <host> <port>
+  // Usage: play.exe <host> <port> [gain [--bind <local IPv4>]]
   class Play : IMMNotificationClient {
-    static readonly MMDeviceEnumerator en = new MMDeviceEnumerator();
+    static MMDeviceEnumerator en;
     static Play notifier;                 // keep callback rooted (not GC'd)
     // From the generated profile, not hand-written: a profile change must move the actual PCM
     // format with it, or classification and the ring would describe a stream we no longer receive.
@@ -94,6 +95,10 @@ namespace AudioBridge {
     [STAThread]
     static void Main(string[] args) {
       if (args.Length > 0 && args[0] == "--self-test") {
+        if (args.Length == 2 && args[1] == "network-play") {
+          Console.WriteLine("network-play-v1");
+          return;
+        }
         RunSelfTest();
         return;
       }
@@ -104,14 +109,22 @@ namespace AudioBridge {
       string host = args.Length > 0 ? args[0] : "127.0.0.1";
       int port = args.Length > 1 ? int.Parse(args[1]) : 45000;
       if (args.Length > 2) { float g; if (float.TryParse(args[2], out g)) gGain = g < 0 ? 0 : (g > 1 ? 1 : g); }
+      IPAddress source = args.Length == 5 && args[3] == "--bind" ? IPAddress.Parse(args[4]) : null;
+      if (args.Length > 3 && source == null) throw new ArgumentException("invalid playback network options");
       try { MediaFoundationApi.Startup(); } catch {}
+      en = new MMDeviceEnumerator();
       notifier = new Play();
       try { en.RegisterEndpointNotificationCallback(notifier); } catch {}
       Console.Error.WriteLine("play -> default device, source " + host + ":" + port);
       while (true) {
         try {
           using (var client = new TcpClient()) {
-            client.Connect(host, port);
+            if (source != null) {
+              client.Client.Bind(new IPEndPoint(source, 0));
+              client.Connect(IPAddress.Parse(host), port);
+            } else {
+              client.Connect(host, port);
+            }
             client.NoDelay = true;
             // Detect a dead / half-open link so the reconnect loop below actually
             // fires. Two failure modes this guards against:

@@ -64,6 +64,17 @@ func TestTailscaleBinding(t *testing.T) {
 	t.Log("all three listener roles used the assigned Tailscale IPv4 and rejected loopback; client source matched")
 }
 
+func TestTailscaleLossStatus(t *testing.T) {
+	a := &App{
+		cfg:        Config{Role: "client", NetworkMode: modeTailscale},
+		active:     true,
+		runNetwork: linkPolicy{bind: "192.0.2.1"},
+	}
+	if status := a.GetStatus(); status.NetworkIssue != tailscaleUnavailable || status.PeerConnected {
+		t.Fatalf("lost source address did not invalidate the audio status: %+v", status)
+	}
+}
+
 func TestNetworkConfigMigration(t *testing.T) {
 	old := deviceTailscaleIP
 	t.Cleanup(func() { deviceTailscaleIP = old })

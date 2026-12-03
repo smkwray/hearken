@@ -127,7 +127,11 @@ func TestMacAudioPathCommands(t *testing.T) {
 			cfg.Role, cfg.Direction = "client", "hostToClient"
 			path = planAudio(roleClientPlayDial, policy, cfg)
 			play, _ = app.buildCmd(ctx, path, cfg)
-			if play == nil || !slices.Contains(play.Args, "tcp://"+tc.peer+":"+tc.capturePort+"?timeout=8000000") {
+			wantDial := "tcp://" + tc.peer + ":" + tc.capturePort + "?timeout=8000000"
+			if tc.mode == modeTailscale {
+				wantDial += "&local_addr=" + tc.bind
+			}
+			if play == nil || !slices.Contains(play.Args, wantDial) {
 				t.Fatalf("dialing player command = %v", play)
 			}
 		})

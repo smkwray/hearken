@@ -120,9 +120,10 @@ type audioRelay struct {
 
 type audioPath struct {
 	role
-	ip    string
-	port  int
-	relay *audioRelay
+	ip       string
+	sourceIP string
+	port     int
+	relay    *audioRelay
 }
 
 // planAudio selects both the child endpoint and who owns the network socket.
@@ -130,6 +131,8 @@ func planAudio(r role, p linkPolicy, c Config) audioPath {
 	path := audioPath{role: r, ip: c.PeerIP, port: r.publicPort()}
 	if r.host() {
 		path.ip = p.bind
+	} else if tailscaleAddress(p.bind) {
+		path.sourceIP = p.bind
 	}
 	if p.encrypted {
 		path.ip, path.port = loopIP, r.childPort()

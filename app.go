@@ -507,10 +507,13 @@ func (a *App) GetStatus() Status {
 			networkIssue = a.networkIssues[channel]
 		}
 	}
-	encrypted := a.runNetwork.encrypted
+	policy := a.runNetwork
 	listening, streaming := a.listening, a.streaming
 	a.mu.Unlock()
-	if !encrypted && active {
+	if active && effectiveMode(cfg) == modeTailscale && !localIPv4Assigned(policy.bind) {
+		networkIssue = tailscaleUnavailable
+		listening, streaming = [4]bool{}, [4]bool{}
+	} else if active && !policy.encrypted {
 		listening, streaming = directAudioStatus(cfg)
 	}
 	_, keyErr := cfg.pairingKey()
@@ -867,10 +870,22 @@ func (a *App) startLocked() string {
 			if err != nil || strings.TrimSpace(out) != "network-capture-v1" {
 				return fail("Update hear-capture for the selected network mode.")
 			}
-		case path.role == roleClientCapDial && path.relay != nil:
-			out, err := run(2*time.Second, captureExe(), "--self-test", "relay-capture")
-			if err != nil || strings.TrimSpace(out) != "relay-capture-v1" {
-				return fail("Update capture.exe for the new loopback relay.")
+		case path.role == roleClientCapDial && (path.sourceIP != "" || path.relay != nil):
+			out, err := run(2*time.Second, captureExe(), "--self-test", "network-capture")
+			if err != nil || strings.TrimSpace(out) != "network-capture-v1" {
+				return fail("Update capture.exe for the selected network mode.")
+			}
+		case path.role == roleClientPlayDial && path.sourceIP != "":
+			if runtime.GOOS == "darwin" {
+				out, err := run(2*time.Second, ffmpegPath(), "-hide_banner", "-h", "protocol=tcp")
+				if err != nil || !strings.Contains(out, "-local_addr ") {
+					return fail("Update ffmpeg for Tailscale playback.")
+				}
+			} else {
+				out, err := run(2*time.Second, playExe(), "--self-test", "network-play")
+				if err != nil || strings.TrimSpace(out) != "network-play-v1" {
+					return fail("Update play.exe for the selected network mode.")
+				}
 			}
 		}
 	}
@@ -1203,7 +1218,7 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 			// client wedges the single-accept listener and every redial is refused.
 			// It is configurable because when NO peer is connected this fires on every
 			// cycle, and a short value turns that into a permanent relaunch loop.
-			return macPlay(fmt.Sprintf("tcp://%s?listen=1&timeout=%d", address(path.ip, path.port), peerTimeoutUs(cfg)))
+			return macPlay(ffmpegTCPInput(path, cfg))
 		}
 		// TODO(win-host): play.exe needs a server mode:
 		//   play.exe --listen <port>  (accept TCP -> WASAPI render to current default device)
@@ -1214,16 +1229,22 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 		if !mac {
 			// play.exe (NAudio/WASAPI) plays to the CURRENT default device and
 			// re-binds on default-device change (BT headphones, device switch).
-			return exec.CommandContext(ctx, playExe(), path.ip, port, gainArg(cfg)), true
+			args := []string{path.ip, port, gainArg(cfg)}
+			if path.sourceIP != "" {
+				args = append(args, "--bind", path.sourceIP)
+			}
+			return exec.CommandContext(ctx, playExe(), args...), true
 		}
 		// Mac client: ffmpeg dials the host and plays to the real output device.
-		return macPlay(fmt.Sprintf("tcp://%s?timeout=%d", address(path.ip, path.port), peerTimeoutUs(cfg)))
+		return macPlay(ffmpegTCPInput(path, cfg))
 
 	case roleClientCapDial: // dial talkPort, send my captured audio
 		if !mac {
 			args := []string{path.ip, port}
 			if path.relay != nil {
-				args = append(args, strconv.Itoa(loopBuffer))
+				args = append(args, "--relay", strconv.Itoa(loopBuffer))
+			} else if path.sourceIP != "" {
+				args = append(args, "--bind", path.sourceIP)
 			}
 			return exec.CommandContext(ctx, captureExe(), args...), true
 		}
@@ -1233,6 +1254,18 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 		return nil, false
 	}
 	return nil, false
+}
+
+func ffmpegTCPInput(path audioPath, cfg Config) string {
+	input := "tcp://" + address(path.ip, path.port) + "?"
+	if path.host() {
+		input += "listen=1&"
+	}
+	input += "timeout=" + strconv.Itoa(peerTimeoutUs(cfg))
+	if path.sourceIP != "" {
+		input += "&local_addr=" + path.sourceIP
+	}
+	return input
 }
 
 // ffmpegPlay reads s16le/48k/stereo from a TCP input (dial "tcp://host:port" or

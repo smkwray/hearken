@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	modeTailscale = "tailscale"
-	modeLAN       = "local"
-	modeRequired  = "choose"
-	chooseNetwork = "The previous bind address requires a network choice. Choose Tailscale or Local network."
+	modeTailscale        = "tailscale"
+	modeLAN              = "local"
+	modeRequired         = "choose"
+	tailscaleUnavailable = "Tailscale IPv4 unavailable. Connect Tailscale or choose Local network."
+	chooseNetwork        = "The previous bind address requires a network choice. Choose Tailscale or Local network."
 )
 
 var (
@@ -45,20 +46,24 @@ func tailscaleAddress(s string) bool {
 func localTailscaleIP() string {
 	out, err := run(2*time.Second, tailscaleBin(), "ip", "-4")
 	ip := strings.TrimSpace(out)
-	if err != nil || !tailscaleAddress(ip) {
+	if err != nil || !tailscaleAddress(ip) || !localIPv4Assigned(ip) {
 		return ""
 	}
+	return ip
+}
+
+func localIPv4Assigned(ip string) bool {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return ""
+		return false
 	}
 	for _, a := range addrs {
 		assigned, _, _ := strings.Cut(a.String(), "/")
 		if ip == assigned {
-			return ip
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
 func effectiveMode(c Config) string {
@@ -315,7 +320,7 @@ func planLink(c Config) (linkPolicy, error) {
 	case modeTailscale:
 		p.bind = deviceTailscaleIP()
 		if !tailscaleAddress(p.bind) {
-			return p, errors.New("Tailscale IPv4 unavailable. Connect Tailscale or choose Local network.")
+			return p, errors.New(tailscaleUnavailable)
 		}
 		if !isHost(c) && !tailscaleAddress(c.PeerIP) {
 			return p, errors.New("Set the host's Tailscale IPv4 address.")

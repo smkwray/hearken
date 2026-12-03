@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Diagnostics;
@@ -14,14 +15,16 @@ namespace AudioBridge {
   // the default device, or add latency to local playback. Anything that ever went
   // wrong here could only affect the copy sent to the Mac -- never what you hear.
   //
-  // Usage: capture.exe <host> <port> [relay send buffer bytes]
+  // Usage: capture.exe <host> <port> [--bind <local IPv4> | --relay <send buffer bytes>]
   class Capture {
     static void Main(string[] args) {
-      if (args.Length == 2 && args[0] == "--self-test" && args[1] == "relay-capture") {
-        Console.WriteLine("relay-capture-v1");
+      if (args.Length == 2 && args[0] == "--self-test" && args[1] == "network-capture") {
+        Console.WriteLine("network-capture-v1");
         return;
       }
-      bool relay = args.Length > 2;
+      bool relay = args.Length == 4 && args[2] == "--relay";
+      IPAddress source = args.Length == 4 && args[2] == "--bind" ? IPAddress.Parse(args[3]) : null;
+      if (args.Length > 2 && !relay && source == null) throw new ArgumentException("invalid capture network options");
       string host = args.Length > 0 ? args[0] : "127.0.0.1";
       int port = args.Length > 1 ? int.Parse(args[1]) : 45001;
       MediaFoundationApi.Startup();
@@ -30,10 +33,15 @@ namespace AudioBridge {
       while (true) {
         try {
           using (var client = new TcpClient()) {
-            client.Connect(host, port);
+            if (source != null) {
+              client.Client.Bind(new IPEndPoint(source, 0));
+              client.Connect(IPAddress.Parse(host), port);
+            } else {
+              client.Connect(host, port);
+            }
             if (relay) {
               if (host != "127.0.0.1") throw new ArgumentException("relay address must be loopback");
-              client.SendBufferSize = int.Parse(args[2]);
+              client.SendBufferSize = int.Parse(args[3]);
               client.ReceiveTimeout = 5000;
             }
             client.NoDelay = true;
