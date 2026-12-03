@@ -32,7 +32,7 @@ The prebuilt apps on the [Releases](https://github.com/smkwray/hearken/releases)
 
 1. Click the menubar or tray icon and choose **Open hearken**. On macOS, opening hearken from Spotlight, Raycast or Launchpad brings up the same window.
 2. Leave the role on **Auto**, which makes the Mac the host (it listens) and Windows the client (it connects).
-3. On the client, press **Scan** to find hosts on your Tailscale network or LAN, or type the address the host shows under "Others reach this device at", then press **Save**.
+3. On the client, press **Scan** to find hosts on the selected network, or type the address the host shows under **This device**, then press **Save**.
 4. Choose the same direction on both machines: **Host→Client** (Mac audio on Windows), **Client→Host** (Windows audio on the Mac) or **Both**, and set the volume.
 5. Close the window. hearken keeps running, and the client reconnects at every login while "Start bridge automatically on launch" is on (the default). **Quit hearken** in the icon menu stops the bridge.
 
@@ -53,6 +53,7 @@ To encrypt a local link, enable **Encrypt** on both devices, copy the host's pai
 ## Security and limitations
 
 - **Tailscale** uses your tailnet's authentication and encryption. **Local network** with **Encrypt** uses the pairing code to authenticate both devices and encrypt audio and link control. Plain **Local network** has no authentication or encryption. Anyone who can reach its ports can listen, send audio, or change the link volume. Keep those ports off the public internet.
+- Pairing codes are long-lived keys with no forward secrecy. Anyone who records encrypted traffic and later obtains the pairing code can decrypt that traffic. Connection timing and traffic sizes remain visible.
 - With Local network encryption, audio still travels unencrypted between hearken and its audio helpers through connections on each computer. Use hearken on computers you control and whose operating system and accounts you trust. Network encryption does not protect audio from other local accounts.
 
 - After a network stall, Mac-to-Windows audio skips ahead: the Mac queues at most about half a second and drops older audio, and the Windows player trims a late burst back to its normal buffer. Windows-to-Mac audio is not trimmed, so a stall makes it play late.
@@ -60,6 +61,7 @@ To encrypt a local link, enable **Encrypt** on both devices, copy the host's pai
 
 ## Troubleshooting
 
+- If hearken refuses to start on Windows because Administrators owns its settings folder, as can happen after running the installer as administrator, rename `%APPDATA%\hearken` to `hearken-backup`. Start hearken as your usual Windows user so it can recreate the folder, then choose your network mode again.
 - Windows hears nothing although both sides show as connected: the Mac host probably lacks microphone permission and is sending silence. Grant it in System Settings → Privacy & Security → Microphone.
 - Crackles or dropouts: press **Mark glitch** when you hear one. It marks the moment in the log (`~/Library/Application Support/hearken/hearken.log` on macOS, `%APPDATA%\hearken\hearken.log` on Windows) beside the sender and receiver measurements.
 
