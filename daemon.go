@@ -23,7 +23,7 @@ var trayGlyphICO []byte // teal elephant silhouette (Windows taskbar)
 func runDaemon() {
 	lock, err := openDaemonLock()
 	if err != nil {
-		logf("daemon lock: %v", err)
+		fmt.Fprintf(os.Stderr, "Could not secure the Hearken daemon lock: %v\n", err)
 		return
 	}
 	defer lock.Close()
@@ -38,7 +38,7 @@ func runDaemon() {
 	}
 	ln, endpoint, err := listenControl()
 	if err != nil {
-		logf("daemon control startup: %v", err)
+		fmt.Fprintf(os.Stderr, "Could not secure the Hearken Settings endpoint: %v\n", err)
 		return
 	}
 	defer ln.Close()

@@ -73,7 +73,8 @@ func TestSettingsRPCRequiresAuthenticatedDaemonAndClient(t *testing.T) {
 	if _, err := parsePairing(code); err != nil {
 		t.Fatal("window could not read its user's host code")
 	}
-	if encoded := string(window.rpc("GetConfig")); encoded == "" || strings.Contains(encoded, code) || strings.Contains(encoded, endpoint.Token) {
+	data, _ := window.rpc("GetConfig")
+	if encoded := string(data); encoded == "" || strings.Contains(encoded, code) || strings.Contains(encoded, endpoint.Token) {
 		t.Fatal("Settings could not read config or the RPC exposed a secret")
 	}
 	if r := window.SetNetwork(modeLAN, false); r != "saved" || a.GetConfig().encrypted() {

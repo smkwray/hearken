@@ -205,7 +205,7 @@ func readConfig(path string) (Config, string, error) {
 
 func readPrivateConfig() (diskConfig, error) {
 	var d diskConfig
-	b, err := os.ReadFile(configPath())
+	b, err := readPrivateFile(configPath())
 	if err == nil {
 		err = json.Unmarshal(b, &d)
 	}
@@ -228,7 +228,7 @@ func writePrivateJSON(path string, value any) error {
 }
 
 func stagePrivateJSON(dir string, value any) (path string, err error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensurePrivateDir(dir); err != nil {
 		return "", err
 	}
 	f, err := os.CreateTemp(dir, ".config-*")

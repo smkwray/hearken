@@ -490,9 +490,14 @@ type PeerInfo struct {
 func (a *App) GetStatus() Status {
 	if a.window {
 		var s Status
-		if err := json.Unmarshal(a.rpc("GetStatus"), &s); err != nil {
-			return Status{OS: runtime.GOOS, PingMs: -1, NetworkIssue: daemonUnavailable, Note: daemonUnavailable}
+		data, issue := a.rpc("GetStatus")
+		if issue == "" {
+			if err := json.Unmarshal(data, &s); err == nil {
+				return s
+			}
+			issue = daemonUnavailable
 		}
+		s = Status{OS: runtime.GOOS, PingMs: -1, NetworkIssue: issue, Note: issue}
 		return s
 	}
 	a.mu.Lock()
@@ -662,7 +667,8 @@ func probeHearken(ip string, timeout time.Duration) bool {
 func (a *App) DiscoverPeers() []PeerInfo {
 	if a.window {
 		var p []PeerInfo
-		json.Unmarshal(a.rpc("DiscoverPeers"), &p)
+		data, _ := a.rpc("DiscoverPeers")
+		json.Unmarshal(data, &p)
 		return p
 	}
 	type cand struct{ ip, name, os string }
@@ -1399,7 +1405,8 @@ func (a *App) disableLegacyServices() {
 func (a *App) GetConfig() Config {
 	if a.window {
 		var c Config
-		json.Unmarshal(a.rpc("GetConfig"), &c)
+		data, _ := a.rpc("GetConfig")
+		json.Unmarshal(data, &c)
 		return c
 	}
 	a.mu.Lock()
