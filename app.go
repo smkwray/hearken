@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"debug/macho"
 	"encoding/binary"
@@ -10,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,8 +38,6 @@ import (
 const hearPort = 45000
 const talkPort = 45001
 const blackholeUID = "BlackHole2ch_UID"
-const daemonAddr = "127.0.0.1:47600" // headless daemon's local control API
-const daemonURL = "http://" + daemonAddr
 const windowLockAddr = "127.0.0.1:47601" // single-instance lock for the config window
 
 type Config struct {
@@ -61,9 +57,9 @@ type Config struct {
 	AutoStart     bool `json:"autoStart"`
 	VolumeKeys    bool `json:"volumeKeys"` // a streaming send-only client mutes its own output and its volume keys drive the host's link volume
 
-	NetworkMode                    string `json:"networkMode"`
-	Encrypt                        bool   `json:"encrypt"`
-	hostCode, peerCode, localToken string
+	NetworkMode        string `json:"networkMode"`
+	Encrypt            bool   `json:"encrypt"`
+	hostCode, peerCode string
 }
 
 const defaultPlayoutMs = 140
@@ -188,9 +184,8 @@ type App struct {
 	// output takeover decided from them. Workers never take it, so a transition may
 	// wait for them while holding it.
 	life          sync.Mutex
-	takeoverIssue string       // why the output takeover is not fully active (guarded by mu)
-	daemon        string       // "" = run the bridge locally (daemon mode); non-"" = proxy to that URL (window mode)
-	hc            *http.Client // window mode HTTP client
+	takeoverIssue string // why the output takeover is not fully active (guarded by mu)
+	window        bool   // forwards Settings calls to the daemon
 }
 
 // NewApp creates the daemon-mode App that actually owns the bridge.
@@ -200,48 +195,13 @@ func NewApp() *App {
 	return a
 }
 
-// NewWindowApp creates the window-mode App: a thin proxy that forwards every
-// bound call to the headless daemon over its local HTTP API. The frontend and
-// Wails bindings are identical to daemon mode — only the implementation differs.
-func NewWindowApp(url string) *App {
-	return &App{daemon: url, hc: &http.Client{Timeout: 8 * time.Second}}
-}
-
-// rpc forwards a method call to the daemon and returns its raw JSON result.
-func (a *App) rpc(method string, args ...any) json.RawMessage {
-	body, _ := json.Marshal(map[string]any{"M": method, "A": args})
-	req, err := http.NewRequest(http.MethodPost, a.daemon+"/rpc", bytes.NewReader(body))
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if privateNetworkRPC(method) {
-		c, err := readPrivateConfig()
-		if err != nil || c.Token == "" {
-			return nil
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Token)
-	}
-	resp, err := a.hc.Do(req)
-	if err != nil {
-		logf("window rpc %s failed: %v", method, err)
-		return nil
-	}
-	defer resp.Body.Close()
-	var out struct {
-		R json.RawMessage `json:"r"`
-	}
-	json.NewDecoder(resp.Body).Decode(&out)
-	return out.R
-}
-
 // startup is the Wails hook for WINDOW mode — a thin client. The daemon owns the
 // bridge, so this only stores the context; it must NOT auto-start anything.
 func (a *App) startup(ctx context.Context) { a.ctx = ctx }
 
 // shutdown: closing the config window must NOT stop the daemon's bridge.
 func (a *App) shutdown(ctx context.Context) {
-	if a.daemon == "" {
+	if !a.window {
 		a.Stop() // only relevant if ever run standalone
 	}
 }
@@ -431,7 +391,7 @@ func receiveOnlyMacHost(cfg Config) bool {
 
 // CheckDeps returns the dependencies missing for the configured direction.
 func (a *App) CheckDeps() []string {
-	if a.daemon != "" {
+	if a.window {
 		return a.GetStatus().MissingDeps
 	}
 	a.mu.Lock()
@@ -524,9 +484,11 @@ type PeerInfo struct {
 }
 
 func (a *App) GetStatus() Status {
-	if a.daemon != "" {
+	if a.window {
 		var s Status
-		json.Unmarshal(a.rpc("GetStatus"), &s)
+		if err := json.Unmarshal(a.rpc("GetStatus"), &s); err != nil {
+			return Status{OS: runtime.GOOS, PingMs: -1, NetworkIssue: daemonUnavailable, Note: daemonUnavailable}
+		}
 		return s
 	}
 	a.mu.Lock()
@@ -691,7 +653,7 @@ func probeHearken(ip string, timeout time.Duration) bool {
 // DiscoverPeers lists online Tailscale peers with a hearken host port open — i.e.
 // hosts this machine can connect to. Bound for the UI "Scan" button.
 func (a *App) DiscoverPeers() []PeerInfo {
-	if a.daemon != "" {
+	if a.window {
 		var p []PeerInfo
 		json.Unmarshal(a.rpc("DiscoverPeers"), &p)
 		return p
@@ -1342,7 +1304,7 @@ func (a *App) disableLegacyServices() {
 // ---- config-changing bound methods -------------------------------------
 
 func (a *App) GetConfig() Config {
-	if a.daemon != "" {
+	if a.window {
 		var c Config
 		json.Unmarshal(a.rpc("GetConfig"), &c)
 		return c
@@ -1353,19 +1315,15 @@ func (a *App) GetConfig() Config {
 }
 
 func (a *App) SetPeerIP(ip string) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("SetPeerIP", ip), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("SetPeerIP", ip)
 	}
 	return a.reconfigure(func(c *Config) { c.PeerIP = strings.TrimSpace(ip) })
 }
 
 func (a *App) SetDirection(dir string) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("SetDirection", dir), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("SetDirection", dir)
 	}
 	return a.reconfigure(func(c *Config) { c.Direction = dir })
 }
@@ -1373,10 +1331,8 @@ func (a *App) SetDirection(dir string) string {
 // SetRole switches whether this machine is the host (listens) or client (dials).
 // "" (or anything else) = auto: host on macOS, client elsewhere.
 func (a *App) SetRole(r string) string {
-	if a.daemon != "" {
-		var res string
-		json.Unmarshal(a.rpc("SetRole", r), &res)
-		return res
+	if a.window {
+		return a.rpcMessage("SetRole", r)
 	}
 	if r != "host" && r != "client" {
 		r = ""
@@ -1385,10 +1341,8 @@ func (a *App) SetRole(r string) string {
 }
 
 func (a *App) ApplyParams(sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs int) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("ApplyParams", sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("ApplyParams", sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs)
 	}
 	return a.reconfigure(func(c *Config) {
 		if sndKB >= 4 {
@@ -1414,10 +1368,8 @@ func (a *App) ApplyParams(sndKB, captureMs, recvKB, playoutMs, peerTimeoutMs int
 // the host. Otherwise it is playback gain, which the players take at launch, so
 // the bridge restarts.
 func (a *App) SetVolume(pct int) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("SetVolume", pct), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("SetVolume", pct)
 	}
 	pct = min(100, max(0, pct))
 	cmd := "set " + strconv.Itoa(pct)
@@ -1458,10 +1410,8 @@ func peerName() string {
 }
 
 func (a *App) SetAutoStart(on bool) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("SetAutoStart", on), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("SetAutoStart", on)
 	}
 	a.mu.Lock()
 	a.cfg.AutoStart = on
@@ -1472,10 +1422,8 @@ func (a *App) SetAutoStart(on bool) string {
 
 // Toggle starts or stops the bridge.
 func (a *App) Toggle() string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("Toggle"), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("Toggle")
 	}
 	a.life.Lock()
 	defer a.life.Unlock()
@@ -1491,10 +1439,8 @@ func (a *App) Toggle() string {
 // MarkGlitch records the owner's audible observation on the supervisor's common
 // monotonic clock so it can be joined to sender, receiver, link, and device events.
 func (a *App) MarkGlitch() string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("MarkGlitch"), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("MarkGlitch")
 	}
 	a.mu.Lock()
 	start := a.bridgeStart
@@ -1541,10 +1487,8 @@ func (a *App) reconfigureLocked(change func(*Config)) string {
 
 // Verify pings the peer and checks for an active stream.
 func (a *App) Verify() string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("Verify"), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("Verify")
 	}
 	a.mu.Lock()
 	cfg := a.cfg

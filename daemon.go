@@ -1,12 +1,9 @@
 package main
 
 import (
-	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -24,44 +21,32 @@ var trayGlyphICO []byte // teal elephant silhouette (Windows taskbar)
 // runDaemon is the default (headless) mode: it owns the bridge, serves a local
 // control API for the window, and shows a tray/menubar icon. No WebView.
 func runDaemon() {
-	// Single instance: grab the control port. If it's already taken, a daemon is
-	// running — just open the config window and exit.
-	ln, err := net.Listen("tcp", daemonAddr)
+	lock, err := openDaemonLock()
 	if err != nil {
+		logf("daemon lock: %v", err)
+		return
+	}
+	defer lock.Close()
+	acquired, err := lockControlFile(lock)
+	if err != nil {
+		logf("daemon lock: %v", err)
+		return
+	}
+	if !acquired {
 		openWindow()
 		return
 	}
+	ln, endpoint, err := listenControl()
+	if err != nil {
+		logf("daemon control startup: %v", err)
+		return
+	}
+	defer ln.Close()
+	defer os.Remove(controlPath())
 	app := NewApp()
-	go app.serveControl(ln)
+	go app.serveControl(ln, endpoint.Token)
 	app.autoStart()
 	runTray(app) // blocks on the main thread (required for the menubar)
-}
-
-// serveControl exposes the bound methods to the window over localhost.
-func (a *App) serveControl(ln net.Listener) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/rpc", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			M string            `json:"M"`
-			A []json.RawMessage `json:"A"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		if privateNetworkRPC(req.M) {
-			a.mu.Lock()
-			token := a.cfg.localToken
-			a.mu.Unlock()
-			if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
-				http.Error(w, "network settings authorization required", http.StatusForbidden)
-				return
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"r": a.dispatch(req.M, req.A)})
-	})
-	http.Serve(ln, mux)
 }
 
 // dispatch maps an RPC method name + JSON args to the real App method.
@@ -197,13 +182,5 @@ func runTray(app *App) {
 			}
 		}()
 	}
-	systray.Run(onReady, func() { os.Exit(0) })
-}
-
-func privateNetworkRPC(method string) bool {
-	switch method {
-	case "SetNetwork", "SetPairingCode", "NewPairingCode":
-		return true
-	}
-	return false
+	systray.Run(onReady, func() {})
 }

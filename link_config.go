@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +33,6 @@ type diskConfig struct {
 	Config
 	HostCode string `json:"hostCode,omitempty"`
 	PeerCode string `json:"peerCode,omitempty"`
-	Token    string `json:"localToken,omitempty"`
 }
 
 func tailscaleAddress(s string) bool {
@@ -131,13 +129,6 @@ func (c Config) pairingKey() ([32]byte, error) {
 }
 
 func prepareConfig(c *Config) error {
-	if c.localToken == "" {
-		var token [32]byte
-		if _, err := rand.Read(token[:]); err != nil {
-			return err
-		}
-		c.localToken = hex.EncodeToString(token[:])
-	}
 	if c.encrypted() && isHost(*c) && c.hostCode == "" {
 		code, err := newPairingCode()
 		if err != nil {
@@ -166,7 +157,7 @@ func readConfig(path string) (Config, string, error) {
 		return c, "", err
 	}
 	c = d.Config
-	c.hostCode, c.peerCode, c.localToken = d.HostCode, d.PeerCode, d.Token
+	c.hostCode, c.peerCode = d.HostCode, d.PeerCode
 	c.PlayoutMs = macPlayoutMs(c.PlayoutMs)
 	var note string
 	switch c.NetworkMode {
@@ -203,6 +194,10 @@ func readPrivateConfig() (diskConfig, error) {
 // Write to a temporary file in the same directory. Restrict permissions before
 // writing any secret, then atomically replace the previous config and its ACL.
 func writeConfig(path string, c Config) error {
+	return writePrivateJSON(path, diskConfig{c, c.hostCode, c.peerCode})
+}
+
+func writePrivateJSON(path string, value any) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -218,7 +213,7 @@ func writeConfig(path string, c Config) error {
 	}
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(diskConfig{c, c.hostCode, c.peerCode, c.localToken}); err != nil {
+	if err := enc.Encode(value); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -257,8 +252,8 @@ func (a *App) saveConfig() {
 }
 
 func (a *App) SetNetwork(mode string, encrypt bool) string {
-	if a.daemon != "" {
-		return a.networkRPC("SetNetwork", mode, encrypt)
+	if a.window {
+		return a.rpcMessage("SetNetwork", mode, encrypt)
 	}
 	if mode != modeLAN && mode != modeTailscale {
 		return "Choose Tailscale or Local network."
@@ -267,8 +262,8 @@ func (a *App) SetNetwork(mode string, encrypt bool) string {
 }
 
 func (a *App) SetPairingCode(code string) string {
-	if a.daemon != "" {
-		return a.networkRPC("SetPairingCode", code)
+	if a.window {
+		return a.rpcMessage("SetPairingCode", code)
 	}
 	key, err := parsePairing(code)
 	if err != nil {
@@ -283,8 +278,8 @@ func (a *App) SetPairingCode(code string) string {
 }
 
 func (a *App) NewPairingCode() string {
-	if a.daemon != "" {
-		return a.networkRPC("NewPairingCode")
+	if a.window {
+		return a.rpcMessage("NewPairingCode")
 	}
 	a.life.Lock()
 	defer a.life.Unlock()
@@ -300,7 +295,7 @@ func (a *App) NewPairingCode() string {
 
 // The Settings window reads the host code from its own user's private file.
 func (a *App) PairingCode() string {
-	if a.daemon != "" {
+	if a.window {
 		d, err := readPrivateConfig()
 		if err == nil && isHost(d.Config) && d.Config.encrypted() {
 			return d.HostCode
@@ -312,14 +307,6 @@ func (a *App) PairingCode() string {
 		return c.hostCode
 	}
 	return ""
-}
-
-func (a *App) networkRPC(method string, args ...any) string {
-	var reply string
-	if err := json.Unmarshal(a.rpc(method, args...), &reply); err != nil {
-		return "Could not save network settings."
-	}
-	return reply
 }
 
 func planLink(c Config) (linkPolicy, error) {

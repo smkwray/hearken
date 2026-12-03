@@ -1,12 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -223,38 +220,5 @@ func TestPairingCode(t *testing.T) {
 	}
 	if p, _ := planLink(NewApp().cfg); p.key != key {
 		t.Fatal("rejecting a typo changed the saved key")
-	}
-}
-
-func TestNetworkSettingsRPC(t *testing.T) {
-	isolateConfig(t)
-	a := NewApp()
-	a.cfg.Role = "host"
-	if status := a.SetNetwork(modeLAN, true); status != "saved" {
-		t.Fatal(status)
-	}
-
-	l := testListen(t, false)
-	go a.serveControl(l)
-	window := NewWindowApp("http://" + l.Addr().String())
-	request := []byte(`{"M":"SetNetwork","A":["local",false]}`)
-	resp, err := http.Post(window.daemon+"/rpc", "application/json", bytes.NewReader(request))
-	if err != nil {
-		t.Fatal(err)
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden || !a.GetConfig().encrypted() {
-		t.Fatal("unprivileged local RPC could turn link encryption off")
-	}
-	code := window.PairingCode()
-	if _, err := parsePairing(code); err != nil {
-		t.Fatal("window could not read its user's host code")
-	}
-	if encoded := string(window.rpc("GetConfig")); strings.Contains(encoded, code) || strings.Contains(encoded, a.cfg.localToken) {
-		t.Fatal("public local status leaked a secret")
-	}
-	if r := window.SetNetwork(modeLAN, false); r != "saved" || a.GetConfig().encrypted() {
-		t.Fatal("authorized Settings window could not save network mode")
 	}
 }

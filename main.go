@@ -40,7 +40,7 @@ func runWindow() {
 		defer ln.Close()
 	}
 
-	app := NewWindowApp(daemonURL)
+	app := &App{window: true}
 	err := wails.Run(&options.App{
 		Title:            "hearken",
 		Width:            440,

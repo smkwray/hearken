@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -429,10 +428,8 @@ func (a *App) reconcileTakeoverLocked() {
 
 // SetVolumeKeys turns the output takeover on or off.
 func (a *App) SetVolumeKeys(on bool) string {
-	if a.daemon != "" {
-		var r string
-		json.Unmarshal(a.rpc("SetVolumeKeys", on), &r)
-		return r
+	if a.window {
+		return a.rpcMessage("SetVolumeKeys", on)
 	}
 	a.life.Lock()
 	defer a.life.Unlock()
