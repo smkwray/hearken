@@ -199,10 +199,11 @@ async function refresh() {
   const sends = s.role === 'host'
     ? s.direction !== 'win2mac' && s.direction !== 'clientToHost'
     : s.direction !== 'mac2win' && s.direction !== 'hostToClient';
-  $('snd').disabled = !sends;
+  const sendBufferActive = sends && (!isWin || (local && s.encrypt));
+  $('snd').disabled = !sendBufferActive;
   $('cap').disabled = isWin;
   $('peert').disabled = isWin;
-  $('snd').closest('.slider').classList.toggle('disabled', !sends);
+  $('snd').closest('.slider').classList.toggle('disabled', !sendBufferActive);
   $('cap').closest('.slider').classList.toggle('disabled', isWin);
   $('peert').closest('.slider').classList.toggle('disabled', isWin);
   $('autostart').checked = !!s.autoStart;
@@ -227,7 +228,7 @@ async function refresh() {
   const peerName = s.peer || 'the peer';
   ['cap', 'snd', 'peert'].forEach((id) => {
     const v = $(id + '-v');
-    if ($(id).disabled) { v.textContent = 'set on ' + peerName; v.classList.add('elsewhere'); }
+    if ($(id).disabled) { v.textContent = id === 'snd' && sends ? 'unavailable in this mode' : 'set on ' + peerName; v.classList.add('elsewhere'); }
     else v.classList.remove('elsewhere');
   });
 }
