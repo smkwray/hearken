@@ -6,8 +6,6 @@
 
 hearken plays the system audio of one computer on another in real time, in either direction or both at once. It works between a Mac host and a Windows client; Mac-to-Mac and Windows-to-Windows are not implemented. It runs as a menubar or tray app built with Go and [Wails](https://wails.io).
 
-Use **Tailscale** for a link protected by your tailnet, or **Local network** with **Encrypt** for a link protected by a shared pairing code. With **Encrypt** off, anyone who can reach the audio or link-control ports can listen, send audio, or change the link volume. Keep the ports off the public internet.
-
 ## Install
 
 The install scripts build from this checkout and need Go 1.23 or later, Node, and Wails v2.12.0 (`go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0`).
@@ -52,7 +50,10 @@ Port 45000 carries the host's audio and port 45001 carries the client's, as 48 k
 
 To encrypt a local link, enable **Encrypt** on both devices, copy the host's pairing code and save it on the client. **New code** replaces the host's key, so copy the new code to the client before reconnecting. Use plain Local network when connecting to an older release on a trusted LAN.
 
-## Limitations
+## Security and limitations
+
+- **Tailscale** uses your tailnet's authentication and encryption. **Local network** with **Encrypt** uses the pairing code to authenticate both devices and encrypt audio and link control. Plain **Local network** has no authentication or encryption. Anyone who can reach its ports can listen, send audio, or change the link volume. Keep those ports off the public internet.
+- With Local network encryption, audio still travels unencrypted between hearken and its audio helpers through connections on each computer. Use hearken on computers you control and whose operating system and accounts you trust. Network encryption does not protect audio from other local accounts.
 
 - After a network stall, Mac-to-Windows audio skips ahead: the Mac queues at most about half a second and drops older audio, and the Windows player trims a late burst back to its normal buffer. Windows-to-Mac audio is not trimmed, so a stall makes it play late.
 - Bluetooth headphones add their own latency, which hearken cannot measure. Use a wired output if latency matters.
