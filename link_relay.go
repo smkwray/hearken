@@ -118,20 +118,41 @@ type audioRelay struct {
 	readLimit time.Duration
 }
 
-func (r role) openRelay(ctx context.Context, p linkPolicy, c Config) (audioRelay, error) {
-	a := audioRelay{
-		role: r, policy: p, sendKB: c.SndBufKB,
-		readLimit: time.Duration(peerTimeoutUs(c)) * time.Microsecond,
+type audioPath struct {
+	role
+	ip    string
+	port  int
+	relay *audioRelay
+}
+
+// planAudio selects both the child endpoint and who owns the network socket.
+func planAudio(r role, p linkPolicy, c Config) audioPath {
+	path := audioPath{role: r, ip: c.PeerIP, port: r.publicPort()}
+	if r.host() {
+		path.ip = p.bind
 	}
+	if p.encrypted {
+		path.ip, path.port = loopIP, r.childPort()
+		path.relay = &audioRelay{
+			role: r, policy: p, sendKB: c.SndBufKB,
+			readLimit: time.Duration(peerTimeoutUs(c)) * time.Microsecond,
+			target:    address(c.PeerIP, r.publicPort()),
+		}
+		if r.host() {
+			path.relay.target = address(path.ip, path.port)
+		}
+	}
+	return path
+}
+
+func (r *audioRelay) listen(ctx context.Context, childPort int) error {
 	var err error
 	if r.host() {
-		a.listener, err = p.listen(ctx, r.publicPort())
-		a.target = address(loopIP, r.childPort())
+		r.listener, err = r.policy.listen(ctx, r.publicPort())
 	} else {
-		a.listener, err = loopListen(ctx, r.childPort())
-		a.target = address(c.PeerIP, r.publicPort())
+		r.listener, err = loopListen(ctx, childPort)
 	}
-	return a, err
+	return err
 }
 
 type relayStats struct {
@@ -179,8 +200,13 @@ func (s relayStats) reason() string {
 
 // The audio stream only carries payload toward the player. A read in the reverse
 // direction observes that endpoint closing even when there are no audio writes.
-func relayAudio(ctx context.Context, source, dest net.Conn, sourceSide, destSide string,
-	readLimit time.Duration, sealed, fromCapture bool) relayStats {
+func relayAudio(ctx context.Context, child net.Conn, peer *sealedConn, fromCapture bool, readLimit time.Duration) relayStats {
+	source, dest := child, net.Conn(peer)
+	sourceSide, destSide := "child", "peer"
+	if !fromCapture {
+		source, dest = peer, child
+		sourceSide, destSide = destSide, sourceSide
+	}
 	stop := context.AfterFunc(ctx, func() { source.Close(); dest.Close() })
 	defer stop()
 	reverse := make(chan error, 1)
@@ -196,43 +222,42 @@ func relayAudio(ctx context.Context, source, dest net.Conn, sourceSide, destSide
 	}()
 	s := relayStats{side: sourceSide}
 	var buf [frameMax + 2]byte
+	var ack = [1]byte{1}
 	for {
-		if readLimit > 0 {
-			source.SetReadDeadline(time.Now().Add(readLimit))
-		}
 		var payload []byte
 		var err error
 		if fromCapture {
-			payload, err = readCaptureBlock(source, buf[:])
+			payload, err = readCaptureBlock(child, buf[:])
 		} else {
-			var n int
-			n, err = source.Read(buf[:frameMax])
-			payload = buf[:n]
-		}
-		if len(payload) != 0 {
-			before := time.Now()
-			dest.SetWriteDeadline(before.Add(peerWriteTimeout))
-			werr := writeLink(dest, payload)
-			s.maxWrite = max(s.maxWrite, time.Since(before))
-			if werr != nil {
-				s.side, s.err = destSide, werr
-				break
-			}
-			s.bytes += int64(len(payload))
-			if sealed {
-				s.frames++
-			}
-			if fromCapture {
-				source.SetWriteDeadline(time.Now().Add(peerWriteTimeout))
-				if err := writeLink(source, []byte{1}); err != nil {
-					s.err = err
-					break
-				}
-			}
+			peer.SetReadDeadline(time.Now().Add(readLimit))
+			payload, err = peer.readFrame()
 		}
 		if err != nil {
 			s.err = err
 			break
+		}
+		before := time.Now()
+		dest.SetWriteDeadline(before.Add(peerWriteTimeout))
+		var writeErr error
+		if fromCapture {
+			writeErr = peer.writeFrame(payload)
+		} else {
+			writeErr = writeLink(child, payload)
+		}
+		s.maxWrite = max(s.maxWrite, time.Since(before))
+		if writeErr != nil {
+			s.side, s.err = destSide, writeErr
+			break
+		}
+		s.bytes += int64(len(payload))
+		s.frames++
+		if fromCapture {
+			// One byte cannot fill the loopback queue: the capture worker must
+			// read this acknowledgement before submitting another block.
+			if err := writeLink(child, ack[:]); err != nil {
+				s.err = err
+				break
+			}
 		}
 	}
 	observedForward := false
@@ -295,7 +320,7 @@ func (r audioRelay) connect(ctx context.Context, accepted net.Conn, ready func(b
 	defer stop()
 	// In the encrypted mode, dialing a local player comes after the key
 	// confirmation. A client player may already be waiting on its local socket.
-	pc, err := r.policy.protect(peer, r.plays(), r.channel())
+	pc, err := confirmLink(peer, r.policy.key, r.plays(), r.channel(), peerHandshake)
 	if err != nil {
 		return relayStats{side: "peer handshake", err: err}, err
 	}
@@ -310,10 +335,7 @@ func (r audioRelay) connect(ctx context.Context, accepted net.Conn, ready func(b
 	defer ready(false)
 	// net's TCP dial/accept paths default to TCP_NODELAY on both relay sockets.
 	// Capture/play children also default to NODELAY where they send data.
-	if r.plays() {
-		return relayAudio(ctx, pc, child, "peer", "child", r.readLimit, r.policy.encrypted, false), nil
-	}
-	return relayAudio(ctx, child, pc, "child", "peer", 0, r.policy.encrypted, true), nil
+	return relayAudio(ctx, child, pc, !r.plays(), r.readLimit), nil
 }
 
 // The relay may be ready a little before its player or capture helper has opened
@@ -366,7 +388,7 @@ func (a *App) runRelay(ctx context.Context, r audioRelay) {
 		}
 		s, hs := r.connect(ctx, c, mark)
 		c.Close()
-		if ctx.Err() == nil && r.policy.encrypted && (mismatch(hs) || s.side == "peer" && linkProtocolError(s.err)) {
+		if ctx.Err() == nil && (mismatch(hs) || s.side == "peer" && linkProtocolError(s.err)) {
 			a.setNetworkIssue(channel, linkMismatch)
 		} else if errors.Is(s.err, errLinkWrap) {
 			a.setNetworkIssue(channel, "Encrypted connection reached its frame limit.")

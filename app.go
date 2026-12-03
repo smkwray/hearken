@@ -542,8 +542,12 @@ func (a *App) GetStatus() Status {
 			networkIssue = a.networkIssues[channel]
 		}
 	}
+	encrypted := a.runNetwork.encrypted
 	listening, streaming := a.listening, a.streaming
 	a.mu.Unlock()
+	if !encrypted && active {
+		listening, streaming = directAudioStatus(cfg)
+	}
 	_, keyErr := cfg.pairingKey()
 
 	s := Status{
@@ -881,51 +885,55 @@ func (a *App) startLocked() string {
 		return fail("Missing dependencies: " + strings.Join(m, ", "))
 	}
 	roles := rolesForDirection(cfg.Direction, isHost(cfg))
-	if runtime.GOOS == "darwin" && containsRole(roles, roleHostCapServe) {
-		capture := filepath.Join(abDir(), "hear-capture")
-		out, err := run(2*time.Second, capture, "--self-test", "--case=relay-capture")
-		if err != nil || strings.TrimSpace(out) != "relay-capture-v1" {
-			return fail("Update hear-capture for the new loopback relay.")
+	var paths []audioPath
+	for _, r := range roles {
+		if r.supported(runtime.GOOS) {
+			paths = append(paths, planAudio(r, policy, cfg))
 		}
 	}
-	if runtime.GOOS == "windows" && containsRole(roles, roleClientCapDial) {
-		out, err := run(2*time.Second, captureExe(), "--self-test", "relay-capture")
-		if err != nil || strings.TrimSpace(out) != "relay-capture-v1" {
-			return fail("Update capture.exe for the new loopback relay.")
+	if len(paths) == 0 {
+		return fail("This audio role is unavailable on this platform.")
+	}
+	for _, path := range paths {
+		switch {
+		case path.role == roleHostCapServe && path.ip != "0.0.0.0":
+			capture := filepath.Join(abDir(), "hear-capture")
+			out, err := run(2*time.Second, capture, "--self-test", "--case=network-capture")
+			if err != nil || strings.TrimSpace(out) != "network-capture-v1" {
+				return fail("Update hear-capture for the selected network mode.")
+			}
+		case path.role == roleClientCapDial && path.relay != nil:
+			out, err := run(2*time.Second, captureExe(), "--self-test", "relay-capture")
+			if err != nil || strings.TrimSpace(out) != "relay-capture-v1" {
+				return fail("Update capture.exe for the new loopback relay.")
+			}
 		}
 	}
 	a.disableLegacyServices() // migration: don't let old launchd/task fight us
 	ctx, cancel := context.WithCancel(context.Background())
-	var relays []audioRelay
 	var listening [4]bool
-	for _, r := range roles {
-		if !r.supported(runtime.GOOS) {
-			continue
-		}
-		relay, err := r.openRelay(ctx, policy, cfg)
-		if err != nil {
-			cancel()
-			for _, opened := range relays {
-				opened.listener.Close()
-			}
-			return fail(fmt.Sprintf("Could not listen for %s: %v", r.channel(), err))
-		}
-		listening[r] = r.host()
-		relays = append(relays, relay)
-	}
-	if len(relays) == 0 {
+	abort := func(note string) string {
 		cancel()
-		return fail("This audio role is unavailable on this platform.")
+		for _, path := range paths {
+			if path.relay != nil && path.relay.listener != nil {
+				path.relay.listener.Close()
+			}
+		}
+		return fail(note)
+	}
+	for _, path := range paths {
+		if path.relay != nil {
+			if err := path.relay.listen(ctx, path.port); err != nil {
+				return abort(fmt.Sprintf("Could not listen for %s: %v", path.channel(), err))
+			}
+			listening[path.role] = path.host()
+		}
 	}
 	var control net.Listener
 	if receiveOnlyMacHost(cfg) {
 		control, err = policy.listen(ctx, linkCtlPort)
 		if err != nil {
-			cancel()
-			for _, opened := range relays {
-				opened.listener.Close()
-			}
-			return fail(fmt.Sprintf("Could not listen for link control: %v", err))
+			return abort(fmt.Sprintf("Could not listen for link control: %v", err))
 		}
 	}
 
@@ -942,10 +950,13 @@ func (a *App) startLocked() string {
 	if runtime.GOOS == "darwin" && containsRole(roles, roleHostCapServe) {
 		a.ensureBridgeOut()
 	}
-	for _, relay := range relays {
-		a.wg.Add(2)
-		go a.runRelay(ctx, relay)
-		go a.supervise(ctx, relay.role, cfg)
+	for _, path := range paths {
+		if path.relay != nil {
+			a.wg.Add(1)
+			go a.runRelay(ctx, *path.relay)
+		}
+		a.wg.Add(1)
+		go a.supervise(ctx, path, cfg)
 	}
 	if control != nil {
 		a.wg.Add(1)
@@ -1115,15 +1126,16 @@ func (a *App) runChildWithTelemetry(cmd *exec.Cmd, logPath string, r role, gener
 // every peerTimeout, and on macOS each relaunch opens a fresh AudioQueue against
 // coreaudiod — a leg nobody is listening to can starve the capture leg that is actually
 // carrying audio. A fixed 1s retry made that a permanent, self-inflicted load.
-func (a *App) supervise(ctx context.Context, r role, cfg Config) {
+func (a *App) supervise(ctx context.Context, path audioPath, cfg Config) {
 	defer a.wg.Done()
+	r := path.role
 	wait := minRelaunchWait
 	generation := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		cmd, retryable := a.buildCmd(ctx, r, cfg)
+		cmd, retryable := a.buildCmd(ctx, path, cfg)
 		if cmd == nil {
 			if !retryable {
 				// Unimplemented role for this OS (a stubbed same-OS cell). Don't spin.
@@ -1170,7 +1182,9 @@ func (a *App) supervise(ctx context.Context, r role, cfg Config) {
 // not implemented on this OS (stop supervising it), true means a prerequisite is
 // temporarily missing (e.g. no output device resolvable) and the supervisor should
 // back off and try again rather than give up or launch a doomed child.
-func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool) {
+func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.Cmd, bool) {
+	r := path.role
+	port := strconv.Itoa(path.port)
 	mac := runtime.GOOS == "darwin"
 
 	// macPlay builds an ffmpeg playback leg, refusing to launch when the real output
@@ -1190,10 +1204,15 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 
 	case roleHostCapServe: // capture my system audio, serve it on hearPort
 		if mac {
-			c := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-capture"),
-				strconv.Itoa(r.childPort()), blackholeUID, loopIP)
+			args := []string{port, blackholeUID, path.ip}
+			sendBuffer := cfg.SndBufKB * 1024
+			if path.relay != nil {
+				args = append(args, "--relay")
+				sendBuffer = loopBuffer
+			}
+			c := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-capture"), args...)
 			c.Env = append(os.Environ(),
-				fmt.Sprintf("BRIDGE_SNDBUF=%d", loopBuffer),
+				fmt.Sprintf("BRIDGE_SNDBUF=%d", sendBuffer),
 				fmt.Sprintf("BRIDGE_AQ_BUF_BYTES=%d", cfg.CaptureMs*48*4))
 			return c, true
 		}
@@ -1208,8 +1227,8 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 				a.mu.Lock()
 				gain := playGain(a.cfg, a.linkMuted) // current, not the config captured at Start
 				a.mu.Unlock()
-				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), loopIP,
-					strconv.Itoa(r.childPort()), strconv.Itoa(peerTimeoutUs(cfg)/1000), gain)
+				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), path.ip,
+					port, strconv.Itoa(peerTimeoutUs(cfg)/1000), gain)
 				cmd.Env = append(os.Environ(), fmt.Sprintf("BRIDGE_PLAYOUT_MS=%d", macPlayoutMs(cfg.PlayoutMs)))
 				return cmd, true
 			}
@@ -1219,7 +1238,7 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 			// client wedges the single-accept listener and every redial is refused.
 			// It is configurable because when NO peer is connected this fires on every
 			// cycle, and a short value turns that into a permanent relaunch loop.
-			return macPlay(fmt.Sprintf("tcp://%s?listen=1&timeout=%d&tcp_nodelay=1", address(loopIP, r.childPort()), peerTimeoutUs(cfg)))
+			return macPlay(fmt.Sprintf("tcp://%s?listen=1&timeout=%d", address(path.ip, path.port), peerTimeoutUs(cfg)))
 		}
 		// TODO(win-host): play.exe needs a server mode:
 		//   play.exe --listen <port>  (accept TCP -> WASAPI render to current default device)
@@ -1230,14 +1249,18 @@ func (a *App) buildCmd(ctx context.Context, r role, cfg Config) (*exec.Cmd, bool
 		if !mac {
 			// play.exe (NAudio/WASAPI) plays to the CURRENT default device and
 			// re-binds on default-device change (BT headphones, device switch).
-			return exec.CommandContext(ctx, playExe(), loopIP, strconv.Itoa(r.childPort()), gainArg(cfg)), true
+			return exec.CommandContext(ctx, playExe(), path.ip, port, gainArg(cfg)), true
 		}
 		// Mac client: ffmpeg dials the host and plays to the real output device.
-		return macPlay(fmt.Sprintf("tcp://%s?timeout=%d&tcp_nodelay=1", address(loopIP, r.childPort()), peerTimeoutUs(cfg)))
+		return macPlay(fmt.Sprintf("tcp://%s?timeout=%d", address(path.ip, path.port), peerTimeoutUs(cfg)))
 
 	case roleClientCapDial: // dial talkPort, send my captured audio
 		if !mac {
-			return exec.CommandContext(ctx, captureExe(), loopIP, strconv.Itoa(r.childPort()), strconv.Itoa(loopBuffer)), true
+			args := []string{path.ip, port}
+			if path.relay != nil {
+				args = append(args, strconv.Itoa(loopBuffer))
+			}
+			return exec.CommandContext(ctx, captureExe(), args...), true
 		}
 		// TODO(mac-client): hear-capture needs a dial mode:
 		//   connect to <peer>:<talkPort> and stream BlackHole, instead of listening.
@@ -1522,8 +1545,12 @@ func (a *App) Verify() string {
 	}
 	a.mu.Lock()
 	cfg := a.cfg
+	active, encrypted := a.active, a.runNetwork.encrypted
 	listening, streaming := a.listening, a.streaming
 	a.mu.Unlock()
+	if !encrypted && active {
+		listening, streaming = directAudioStatus(cfg)
+	}
 	connected := false
 	for _, up := range streaming {
 		connected = connected || up
@@ -1562,6 +1589,64 @@ func (a *App) Verify() string {
 		b.WriteString("No active audio stream yet.")
 	}
 	return b.String()
+}
+
+func directAudioStatus(cfg Config) (listening, streaming [4]bool) {
+	for _, r := range rolesForDirection(cfg.Direction, isHost(cfg)) {
+		if !r.supported(runtime.GOOS) {
+			continue
+		}
+		if r.host() {
+			streaming[r] = portEstablished(r.publicPort())
+			listening[r] = streaming[r] || portListening(r.publicPort())
+		} else {
+			streaming[r] = connEstablishedToPeer(cfg.PeerIP, r.publicPort())
+		}
+	}
+	return
+}
+
+// ---- platform probes (OS-aware: lsof on macOS, netstat on Windows) -------
+
+// portListening: is a local TCP port in LISTEN state (host serving)?
+func portListening(port int) bool {
+	if runtime.GOOS == "windows" {
+		return netstatHas(fmt.Sprintf(":%d", port), "LISTENING")
+	}
+	out, _ := run(3*time.Second, "lsof", "-nP", fmt.Sprintf("-iTCP:%d", port), "-sTCP:LISTEN")
+	return strings.Contains(out, "LISTEN")
+}
+
+// portEstablished: is a peer connected to my local port (host side)?
+func portEstablished(port int) bool {
+	if runtime.GOOS == "windows" {
+		return netstatHas(fmt.Sprintf(":%d", port), "ESTABLISHED")
+	}
+	out, _ := run(3*time.Second, "lsof", "-nP", fmt.Sprintf("-iTCP:%d", port), "-sTCP:ESTABLISHED")
+	return strings.Contains(out, "ESTABLISHED")
+}
+
+// connEstablishedToPeer: am I (client) connected out to peer:port?
+func connEstablishedToPeer(pip string, port int) bool {
+	if pip == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return netstatHas(fmt.Sprintf("%s:%d", pip, port), "ESTABLISHED")
+	}
+	out, _ := run(3*time.Second, "lsof", "-nP", fmt.Sprintf("-iTCP@%s:%d", pip, port), "-sTCP:ESTABLISHED")
+	return strings.Contains(out, "ESTABLISHED")
+}
+
+func netstatHas(needle, state string) bool {
+	out, _ := run(3*time.Second, "netstat", "-an")
+	st := strings.ToUpper(state)
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, needle) && strings.Contains(strings.ToUpper(l), st) {
+			return true
+		}
+	}
+	return false
 }
 
 func bridgeOutIsDefault() bool {

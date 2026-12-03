@@ -122,59 +122,79 @@ func fakeCapture(c net.Conn, data []byte) error {
 }
 
 func TestRelayRoundTrip(t *testing.T) {
-	for _, name := range []string{"plain", "encrypted"} {
-		for _, r := range []role{roleHostCapServe, roleHostPlayServe} {
-			t.Run(name+"/"+r.channel(), func(t *testing.T) {
-				p := linkPolicy{encrypted: name == "encrypted", key: testLinkKey}
-				capture, player := relayPair(t, r, p, p)
-				wanted := bytes.Repeat([]byte{0, 1, 0xff, 3, 17, 5, 'H', 'K', 'N', '1'}, 1873)
-				got := make([]byte, len(wanted))
-				capture.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				player.SetReadDeadline(time.Now().Add(2 * time.Second))
-				sent := make(chan error, 1)
-				go func() { sent <- fakeCapture(capture, wanted) }()
-				_, readErr := io.ReadFull(player, got)
-				if err := <-sent; err != nil {
-					t.Fatal(err)
-				}
-				if readErr != nil || !bytes.Equal(wanted, got) {
-					t.Fatalf("PCM changed: %v", readErr)
-				}
-				// Player closure must propagate upstream even when the source is idle.
-				player.Close()
-				capture.SetReadDeadline(time.Now().Add(time.Second))
-				if n, err := capture.Read(make([]byte, 1)); n != 0 || err != io.EOF {
-					t.Fatalf("capture stayed attached after player closed: %d %v", n, err)
-				}
-			})
-		}
+	for _, r := range []role{roleHostCapServe, roleHostPlayServe} {
+		t.Run(r.channel(), func(t *testing.T) {
+			p := linkPolicy{encrypted: true, key: testLinkKey}
+			capture, player := relayPair(t, r, p, p)
+			wanted := bytes.Repeat([]byte{0, 1, 0xff, 3, 17, 5, 'H', 'K', 'N', '1'}, 1873)
+			got := make([]byte, len(wanted))
+			capture.SetDeadline(time.Now().Add(2 * time.Second))
+			player.SetReadDeadline(time.Now().Add(2 * time.Second))
+			sent := make(chan error, 1)
+			go func() { sent <- fakeCapture(capture, wanted) }()
+			_, readErr := io.ReadFull(player, got)
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+			if readErr != nil || !bytes.Equal(wanted, got) {
+				t.Fatalf("PCM changed: %v", readErr)
+			}
+			player.Close()
+			capture.SetReadDeadline(time.Now().Add(time.Second))
+			if n, err := capture.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Fatalf("capture stayed attached after player closed: %d %v", n, err)
+			}
+		})
 	}
 }
 
-func TestRelayPlainWireCompatibility(t *testing.T) {
+func TestDirectAudioWireCompatibility(t *testing.T) {
 	payload := bytes.Repeat([]byte{14, 0, 12, 4}, 1280)
-	for _, r := range []role{roleHostCapServe, roleHostPlayServe} {
-		t.Run(r.channel(), func(t *testing.T) {
-			child := testListen(t, true)
-			_, addr := testRelay(t, r, linkPolicy{}, child.Addr(), 16)
-			raw := testDial(t, addr, 0)
-			c := testAccept(t, child)
-			for _, s := range []net.Conn{raw, c} {
-				s.SetDeadline(time.Now().Add(time.Second))
-			}
-			sent := make(chan error, 1)
-			player := raw
-			if r.plays() {
-				player = c
-				go func() { sent <- writeLink(raw, payload); raw.Close() }()
-			} else {
-				go func() { sent <- fakeCapture(c, payload); c.Close() }()
-			}
-			b, err := io.ReadAll(player)
-			if sendErr := <-sent; sendErr != nil || err != nil || !bytes.Equal(b, payload) {
-				t.Fatalf("plain wire bytes changed: sent=%v, read=%v, bytes=%d", sendErr, err, len(b))
-			}
-		})
+	for _, bind := range []string{"0.0.0.0", loopIP} {
+		for _, host := range []role{roleHostCapServe, roleHostPlayServe} {
+			t.Run(bind+"/"+host.channel(), func(t *testing.T) {
+				client := roleClientCapDial
+				if host == roleHostCapServe {
+					client = roleClientPlayDial
+				}
+				policy, cfg := linkPolicy{bind: bind}, Config{PeerIP: loopIP}
+				listen, dial := planAudio(host, policy, cfg), planAudio(client, policy, cfg)
+				if listen.relay != nil || dial.relay != nil || listen.ip != bind || dial.ip != cfg.PeerIP ||
+					listen.port != host.publicPort() || dial.port != listen.port {
+					t.Fatalf("direct child endpoints: host=%+v client=%+v", listen, dial)
+				}
+				// Substitute an ephemeral port and let the child endpoint own
+				// the listener. The peer sends and receives legacy raw PCM.
+				l, err := net.Listen("tcp4", address(listen.ip, 0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { l.Close() })
+				dialAddr := &net.TCPAddr{IP: net.ParseIP(dial.ip), Port: l.Addr().(*net.TCPAddr).Port}
+				dialed := testDial(t, dialAddr, 0)
+				accepted := testAccept(t, l.(*net.TCPListener))
+				capture, player := accepted, dialed
+				if host.plays() {
+					capture, player = dialed, accepted
+				}
+				capture.SetDeadline(time.Now().Add(time.Second))
+				player.SetDeadline(time.Now().Add(time.Second))
+				if err := writeLink(capture, payload); err != nil {
+					t.Fatal(err)
+				}
+				if err := capture.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				b, err := io.ReadAll(player)
+				if err != nil || !bytes.Equal(b, payload) {
+					t.Fatalf("raw PCM changed: read=%v, bytes=%d", err, len(b))
+				}
+				player.CloseWrite()
+				if b, err := io.ReadAll(capture); len(b) != 0 || err != nil {
+					t.Fatalf("unexpected reverse traffic: %d bytes, %v", len(b), err)
+				}
+			})
+		}
 	}
 }
 
@@ -282,95 +302,75 @@ func TestRelayRejectsUnauthenticatedFrames(t *testing.T) {
 
 func TestRelayMixedModesStaySilent(t *testing.T) {
 	sealed := linkPolicy{encrypted: true, key: testLinkKey}
-	plain := linkPolicy{}
-	for _, scenario := range []string{"plain-to-encrypted", "encrypted-to-plain", "legacy-sender", "legacy-player"} {
-		for _, r := range []role{roleHostCapServe, roleHostPlayServe} {
-			t.Run(scenario+"/"+r.channel(), func(t *testing.T) {
-				capRole, playRole := roleHostCapServe, roleClientPlayDial
-				if r == roleHostPlayServe {
-					capRole, playRole = roleClientCapDial, r
-				}
-				fake := testListen(t, true)
-				audio := []byte("existing raw PCM bytes from source")
-				switch scenario {
-				case "plain-to-encrypted", "legacy-sender":
-					target := fake.Addr()
-					if playRole.host() {
-						_, on := testRelay(t, playRole, sealed, target, 16)
-						if scenario == "plain-to-encrypted" {
-							_, capt := testRelay(t, capRole, plain, on, 16)
-							sendCaptureBlock(testDial(t, capt, loopBuffer), audio)
-						} else {
-							testDial(t, on, 0).Write(audio)
-						}
-						noAcceptedChild(t, fake)
-						return
-					}
-					if scenario == "plain-to-encrypted" {
-						_, target = testRelay(t, capRole, plain, target, 16)
-					}
-					_, on := testRelay(t, playRole, sealed, target, 16)
-					player := testDial(t, on, loopBuffer)
-					capture := testAccept(t, fake)
-					// A new plain sender may already have closed on the
-					// unexpected reverse bytes. An old sender ignores them.
-					if scenario == "plain-to-encrypted" {
-						sendCaptureBlock(capture, audio)
-					} else {
-						capture.Write(audio)
-					}
-					requireSilentEOF(t, player)
-				case "encrypted-to-plain", "legacy-player":
-					if capRole.host() {
-						_, capt := testRelay(t, capRole, sealed, fake.Addr(), 16)
-						if scenario == "legacy-player" {
-							requireSilentEOF(t, testDial(t, capt, 0))
-						} else {
-							_, on := testRelay(t, playRole, plain, capt, 16)
-							requireSilentEOF(t, testDial(t, on, loopBuffer))
-						}
-						noAcceptedChild(t, fake)
-						return
-					}
-					target := fake.Addr()
-					if scenario == "encrypted-to-plain" {
-						_, target = testRelay(t, playRole, plain, target, 16)
-					}
-					_, capt := testRelay(t, capRole, sealed, target, 16)
-					source := testDial(t, capt, loopBuffer)
-					if err := sendCaptureBlock(source, audio); err != nil {
-						t.Fatal(err)
-					}
-					requireSilentEOF(t, testAccept(t, fake))
-				}
-			})
+	audio := []byte("existing raw PCM bytes from source")
+	// Direct children use the legacy wire format, including the absence of
+	// reverse traffic. Exercise each receiving and sending role against it.
+	t.Run("raw-to-encrypted/talk", func(t *testing.T) {
+		child := testListen(t, true)
+		_, on := testRelay(t, roleHostPlayServe, sealed, child.Addr(), 16)
+		if err := writeLink(testDial(t, on, 0), audio); err != nil {
+			t.Fatal(err)
 		}
-	}
+		noAcceptedChild(t, child)
+	})
+	t.Run("raw-to-encrypted/hear", func(t *testing.T) {
+		raw := testListen(t, false)
+		_, on := testRelay(t, roleClientPlayDial, sealed, raw.Addr(), 16)
+		player := testDial(t, on, loopBuffer)
+		if err := writeLink(testAccept(t, raw), audio); err != nil {
+			t.Fatal(err)
+		}
+		requireSilentEOF(t, player)
+	})
+	t.Run("encrypted-to-raw/hear", func(t *testing.T) {
+		child := testListen(t, true)
+		_, on := testRelay(t, roleHostCapServe, sealed, child.Addr(), 16)
+		requireSilentEOF(t, testDial(t, on, 0))
+		noAcceptedChild(t, child)
+	})
+	t.Run("encrypted-to-raw/talk", func(t *testing.T) {
+		raw := testListen(t, false)
+		_, on := testRelay(t, roleClientCapDial, sealed, raw.Addr(), 16)
+		source := testDial(t, on, loopBuffer)
+		if err := sendCaptureBlock(source, audio); err != nil {
+			t.Fatal(err)
+		}
+		requireSilentEOF(t, testAccept(t, raw))
+	})
 }
 
 func TestRelayLatency(t *testing.T) {
-	for _, name := range []string{"direct", "plain", "encrypted"} {
+	for _, name := range []string{"direct-plain", "direct-tailscale-bind", "encrypted"} {
 		t.Run(name, func(t *testing.T) {
 			control := testListen(t, false)
 			directIn, directOut := testDial(t, control.Addr(), 16*1024), testAccept(t, control)
-			if name == "direct" {
-				base := testListen(t, false)
-				in, out := testDial(t, base.Addr(), 16*1024), testAccept(t, base)
+			if name != "encrypted" {
+				bind := "0.0.0.0"
+				if name == "direct-tailscale-bind" {
+					bind = loopIP // stand-in for a specific local interface
+				}
+				path := planAudio(roleHostPlayServe, linkPolicy{bind: bind}, Config{})
+				if path.relay != nil {
+					t.Fatal("direct audio selected a relay")
+				}
+				base, err := net.Listen("tcp4", address(path.ip, 0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { base.Close() })
+				target := &net.TCPAddr{IP: net.ParseIP(loopIP), Port: base.Addr().(*net.TCPAddr).Port}
+				in, out := testDial(t, target, 16*1024), testAccept(t, base.(*net.TCPListener))
 				measureRelayLatency(t, in, out, directIn, directOut, false)
 				return
 			}
-			p := linkPolicy{encrypted: name == "encrypted", key: testLinkKey}
+			p := linkPolicy{encrypted: true, key: testLinkKey}
 			peer := testListen(t, false)
 			a, relay := testRelay(t, roleClientCapDial, p, peer.Addr(), 16)
 			capture := testDial(t, relay, loopBuffer)
 			raw := testAccept(t, peer)
-			var player net.Conn = raw
-			if p.encrypted {
-				var err error
-				player, err = confirmLink(raw, p.key, true, "talk", time.Second)
-				if err != nil {
-					t.Fatal(err)
-				}
+			player, err := confirmLink(raw, p.key, true, "talk", time.Second)
+			if err != nil {
+				t.Fatal(err)
 			}
 			waitFor(t, "sender relay never became ready", func() bool {
 				a.mu.Lock()
@@ -433,7 +433,7 @@ func measureRelayLatency(t *testing.T, capture, player, directIn, directOut net.
 		return v[(len(v)*99+99)/100-1]
 	}
 	baseline, total, overhead := p99(control), p99(path), p99(added)
-	t.Logf("%d samples, 1.536 Mbit/s: direct p99=%v relay p99=%v paired added p99=%v", samples, baseline, total, overhead)
+	t.Logf("%d samples, 1.536 Mbit/s: reference p99=%v path p99=%v paired added p99=%v", samples, baseline, total, overhead)
 	if relay && overhead >= time.Millisecond {
 		t.Fatalf("relay added p99 %v exceeds 1 ms", overhead)
 	}
@@ -441,75 +441,71 @@ func measureRelayLatency(t *testing.T, capture, player, directIn, directOut net.
 
 func TestRelayBackpressure(t *testing.T) {
 	for _, kb := range []int{4, 16, 64} {
-		for _, sealed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("send-%dKiB/sealed-%t", kb, sealed), func(t *testing.T) {
-				public := testListen(t, false)
-				loop := testListen(t, true)
-				p := linkPolicy{encrypted: sealed, key: testLinkKey}
-				r := audioRelay{role: roleClientCapDial, policy: p, target: public.Addr().String(), sendKB: kb}
-				capture := testDial(t, loop.Addr(), loopBuffer)
-				accepted := testAccept(t, loop)
-				done, ready := make(chan relayStats, 1), make(chan struct{})
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				go func() {
-					s, _ := r.connect(ctx, accepted, func(up bool) {
-						if up {
-							close(ready)
-						}
-					})
-					done <- s
-				}()
-				// Do not read any payload. The initial exchange in encrypted
-				// mode lets the sender open the session before the stall.
-				target := testAccept(t, public)
-				if err := target.SetReadBuffer(8 * 1024); err != nil {
-					t.Fatal(err)
-				}
-				if sealed {
-					if _, err := confirmLink(target, p.key, true, "talk", time.Second); err != nil {
-						t.Fatal(err)
+		t.Run(fmt.Sprintf("send-%dKiB", kb), func(t *testing.T) {
+			public := testListen(t, false)
+			loop := testListen(t, true)
+			p := linkPolicy{encrypted: true, key: testLinkKey}
+			r := audioRelay{role: roleClientCapDial, policy: p, target: public.Addr().String(), sendKB: kb}
+			capture := testDial(t, loop.Addr(), loopBuffer)
+			accepted := testAccept(t, loop)
+			done, ready := make(chan relayStats, 1), make(chan struct{})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				s, _ := r.connect(ctx, accepted, func(up bool) {
+					if up {
+						close(ready)
 					}
+				})
+				done <- s
+			}()
+			// Do not read any payload. The initial exchange in encrypted
+			// mode lets the sender open the session before the stall.
+			target := testAccept(t, public)
+			if err := target.SetReadBuffer(8 * 1024); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := confirmLink(target, p.key, true, "talk", time.Second); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-ready:
+			case <-time.After(time.Second):
+				t.Fatal("the sending relay was not ready")
+			}
+			deadline := time.Now().Add(400 * time.Millisecond)
+			capture.SetDeadline(deadline)
+			var acked, inFlight int
+			var err error
+			chunk := make([]byte, 3840)
+			for acked < 2*1024*1024 {
+				if err = sendCaptureBlock(capture, chunk); err != nil {
+					break
 				}
-				select {
-				case <-ready:
-				case <-time.After(time.Second):
-					t.Fatal("the sending relay was not ready")
+				inFlight = len(chunk)
+				if err = readCaptureACK(capture); err != nil {
+					break
 				}
-				deadline := time.Now().Add(400 * time.Millisecond)
-				capture.SetDeadline(deadline)
-				var acked, inFlight int
-				var err error
-				chunk := make([]byte, 3840)
-				for acked < 2*1024*1024 {
-					if err = sendCaptureBlock(capture, chunk); err != nil {
-						break
-					}
-					inFlight = len(chunk)
-					if err = readCaptureACK(capture); err != nil {
-						break
-					}
-					acked += inFlight
-					inFlight = 0
-				}
-				if !isTimeout(err) || inFlight == 0 {
-					t.Fatalf("expected a blocked capture worker waiting for acknowledgement, wrote %d: %v", acked, err)
-				}
-				cancel()
-				s := <-done
-				extra := int64(acked) - s.bytes
-				t.Logf("capture acknowledged=%d bytes (%.2f ms), forwarded=%d, extra queued=%d, in-flight=%d bytes, public sndbuf=%d, write stall=%v",
-					acked, float64(acked)/192, s.bytes, extra, inFlight, s.sendBuffer, s.maxWrite)
-				if s.sendBuffer < kb*1024 || s.sendBuffer > kb*2048 {
-					t.Fatalf("public socket send buffer=%d, wanted %d KiB subject to kernel accounting", s.sendBuffer, kb)
-				}
-				if extra != 0 {
-					t.Fatalf("acknowledged %d bytes beyond public writes", extra)
-				}
-				if s.maxWrite < 100*time.Millisecond {
-					t.Fatal("capture stalled without measured backpressure at the public socket")
-				}
-			})
-		}
+				acked += inFlight
+				inFlight = 0
+			}
+			if !isTimeout(err) || inFlight == 0 {
+				t.Fatalf("expected a blocked capture worker waiting for acknowledgement, wrote %d: %v", acked, err)
+			}
+			cancel()
+			s := <-done
+			extra := int64(acked) - s.bytes
+			t.Logf("capture acknowledged=%d bytes (%.2f ms), forwarded=%d, extra queued=%d, in-flight=%d bytes, public sndbuf=%d, write stall=%v",
+				acked, float64(acked)/192, s.bytes, extra, inFlight, s.sendBuffer, s.maxWrite)
+			if s.sendBuffer < kb*1024 || s.sendBuffer > kb*2048 {
+				t.Fatalf("public socket send buffer=%d, wanted %d KiB subject to kernel accounting", s.sendBuffer, kb)
+			}
+			if extra != 0 {
+				t.Fatalf("acknowledged %d bytes beyond public writes", extra)
+			}
+			if s.maxWrite < 100*time.Millisecond {
+				t.Fatal("capture stalled without measured backpressure at the public socket")
+			}
+		})
 	}
 }

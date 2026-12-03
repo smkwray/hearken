@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
@@ -37,45 +38,47 @@ var (
 type sealedConn struct {
 	net.Conn
 	rx, tx  linkCipher
+	reader  *bufio.Reader
+	size    [2]byte
 	rbuf    [frameMax + chacha20poly1305.Overhead]byte
 	wbuf    [2 + frameMax + chacha20poly1305.Overhead]byte
 	pending []byte
 }
 
 type linkCipher struct {
-	aead cipher.AEAD
-	seq  uint64
+	aead  cipher.AEAD
+	seq   uint64
+	nonce [chacha20poly1305.NonceSize]byte
 }
 
-func (s *linkCipher) nonce() (n [chacha20poly1305.NonceSize]byte, err error) {
+func (s *linkCipher) nextNonce() ([]byte, error) {
 	if s.seq == math.MaxUint64 {
-		return n, errLinkWrap
+		return nil, errLinkWrap
 	}
-	binary.BigEndian.PutUint64(n[4:], s.seq)
+	binary.BigEndian.PutUint64(s.nonce[4:], s.seq)
 	s.seq++
-	return n, nil
+	return s.nonce[:], nil
 }
 
 func (c *sealedConn) readFrame() ([]byte, error) {
-	var size [2]byte
-	if n, err := io.ReadFull(c.Conn, size[:]); err != nil {
+	if n, err := io.ReadFull(c.reader, c.size[:]); err != nil {
 		if n != 0 {
 			return nil, fmt.Errorf("%w: %w", errLinkCut, err)
 		}
 		return nil, err
 	}
-	n := int(binary.BigEndian.Uint16(size[:]))
+	n := int(binary.BigEndian.Uint16(c.size[:]))
 	if n <= chacha20poly1305.Overhead || n > len(c.rbuf) {
 		return nil, errLinkSize
 	}
-	if _, err := io.ReadFull(c.Conn, c.rbuf[:n]); err != nil {
+	if _, err := io.ReadFull(c.reader, c.rbuf[:n]); err != nil {
 		return nil, fmt.Errorf("%w: %w", errLinkCut, err)
 	}
-	nonce, err := c.rx.nonce()
+	nonce, err := c.rx.nextNonce()
 	if err != nil {
 		return nil, err
 	}
-	b, err := c.rx.aead.Open(c.rbuf[:0], nonce[:], c.rbuf[:n], size[:])
+	b, err := c.rx.aead.Open(c.rbuf[:0], nonce, c.rbuf[:n], c.size[:])
 	if err != nil {
 		return nil, errLinkTag
 	}
@@ -83,13 +86,13 @@ func (c *sealedConn) readFrame() ([]byte, error) {
 }
 
 func (c *sealedConn) writeFrame(p []byte) error {
-	nonce, err := c.tx.nonce()
+	nonce, err := c.tx.nextNonce()
 	if err != nil {
 		return err
 	}
 	b := c.wbuf[:2]
 	binary.BigEndian.PutUint16(b, uint16(len(p)+chacha20poly1305.Overhead))
-	wire := c.tx.aead.Seal(b, nonce[:], p, b)
+	wire := c.tx.aead.Seal(b, nonce, p, b)
 	return writeLink(c.Conn, wire)
 }
 
@@ -212,6 +215,8 @@ func confirmLink(c net.Conn, key [32]byte, first bool, channel string, timeout t
 		return nil, err
 	}
 	s := &sealedConn{Conn: c, rx: rev, tx: fwd}
+	// Pull the length and body together when TCP already has a complete frame.
+	s.reader = bufio.NewReaderSize(c, len(s.rbuf)+len(s.size))
 	if !first {
 		s.rx, s.tx = s.tx, s.rx
 	}

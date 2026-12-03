@@ -54,8 +54,8 @@ func TestReceiveOnlyHostUsesDefaultOutputHelper(t *testing.T) {
 		if !slices.Equal(roles, []role{roleHostPlayServe}) || len(checkDeps(cfg)) != 0 {
 			t.Fatalf("%s: roles=%v deps=%v", dir, roles, checkDeps(cfg))
 		}
-		cmd, retry := app.buildCmd(context.Background(), roles[0], cfg)
-		want := []string{player, loopIP, "45101", "8000", "1.000"}
+		cmd, retry := app.buildCmd(context.Background(), planAudio(roles[0], linkPolicy{bind: "0.0.0.0"}, cfg), cfg)
+		want := []string{player, "0.0.0.0", "45001", "8000", "1.000"}
 		if !retry || cmd == nil || !slices.Equal(cmd.Args, want) {
 			t.Fatalf("%s: command=%v retry=%t", dir, cmd, retry)
 		}
@@ -66,6 +66,71 @@ func TestReceiveOnlyHostUsesDefaultOutputHelper(t *testing.T) {
 	cfg.Direction = "both"
 	if receiveOnlyMacHost(cfg) {
 		t.Fatal("duplex playback must avoid the capture aggregate")
+	}
+}
+
+func TestMacAudioPathCommands(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	helperDir := filepath.Join(tmp, "audio-bridge")
+	if err := os.MkdirAll(helperDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(helperDir, "find-output-index"), []byte("#!/bin/sh\nprintf '1\\n'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := deviceTailscaleIP
+	t.Cleanup(func() { deviceTailscaleIP = old })
+	deviceTailscaleIP = func() string { return "100.64.0.1" }
+	for _, tc := range []struct {
+		name, mode, bind, peer string
+		encrypted              bool
+		capturePort, playPort  string
+	}{
+		{"plain", modeLAN, "0.0.0.0", "192.0.2.1", false, "45000", "45001"},
+		{"tailscale", modeTailscale, "100.64.0.1", "100.64.0.2", false, "45000", "45001"},
+		{"encrypted", modeLAN, loopIP, loopIP, true, "45100", "45101"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Role, cfg.Direction, cfg.NetworkMode, cfg.Encrypt = "host", "both", tc.mode, tc.encrypted
+			cfg.hostCode = formatPairing(testLinkKey)
+			cfg.PeerIP = tc.peer
+			policy, err := planLink(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := &App{cfg: cfg}
+			path := planAudio(roleHostCapServe, policy, cfg)
+			if (path.relay != nil) != tc.encrypted {
+				t.Fatalf("relay selection: %+v", path)
+			}
+			capture, _ := app.buildCmd(ctx, path, cfg)
+			want := []string{tc.capturePort, blackholeUID, tc.bind}
+			if tc.encrypted {
+				want = append(want, "--relay")
+			}
+			if !slices.Equal(capture.Args[1:], want) {
+				t.Fatalf("capture args = %v, want %v", capture.Args[1:], want)
+			}
+			path = planAudio(roleHostPlayServe, policy, cfg)
+			play, _ := app.buildCmd(ctx, path, cfg)
+			if play == nil || !slices.Contains(play.Args, "tcp://"+tc.bind+":"+tc.playPort+"?listen=1&timeout=8000000") {
+				t.Fatalf("duplex player command = %v", play)
+			}
+			cfg.Direction = "clientToHost"
+			play, _ = app.buildCmd(ctx, path, cfg)
+			if !slices.Equal(play.Args[1:3], []string{tc.bind, tc.playPort}) {
+				t.Fatalf("receive-only player command = %v", play.Args)
+			}
+			cfg.Role, cfg.Direction = "client", "hostToClient"
+			path = planAudio(roleClientPlayDial, policy, cfg)
+			play, _ = app.buildCmd(ctx, path, cfg)
+			if play == nil || !slices.Contains(play.Args, "tcp://"+tc.peer+":"+tc.capturePort+"?timeout=8000000") {
+				t.Fatalf("dialing player command = %v", play)
+			}
+		})
 	}
 }
 
@@ -87,12 +152,12 @@ func TestReceiverPlayerStartsAtCurrentLinkVolume(t *testing.T) {
 	}
 	app.cfg = stale
 	app.cfg.VolumePct = 80
-	cmd, _ := app.buildCmd(context.Background(), roleHostPlayServe, stale)
+	cmd, _ := app.buildCmd(context.Background(), planAudio(roleHostPlayServe, linkPolicy{bind: "0.0.0.0"}, stale), stale)
 	if cmd == nil || cmd.Args[len(cmd.Args)-1] != "0.800" {
 		t.Fatalf("player launched with %v, want gain 0.800", cmd)
 	}
 	app.linkMuted = true
-	cmd, _ = app.buildCmd(context.Background(), roleHostPlayServe, stale)
+	cmd, _ = app.buildCmd(context.Background(), planAudio(roleHostPlayServe, linkPolicy{bind: "0.0.0.0"}, stale), stale)
 	if cmd.Args[len(cmd.Args)-1] != "0.000" {
 		t.Fatalf("muted link launched the player at %s", cmd.Args[len(cmd.Args)-1])
 	}

@@ -2,13 +2,15 @@
 // Replaces the glitchy `ffmpeg -f avfoundation` capture. Captures the given
 // audio device (by UID) via an input AudioQueue and streams raw s16le 48k
 // stereo to a single connected TCP client. Re-accepts on disconnect.
-//   usage: hear-capture <port> <deviceUID> <local IPv4>
+//   usage: hear-capture <port> <deviceUID> [<local IPv4> [--relay]]
 //          hear-capture --self-test
 import Foundation
 import AudioToolbox
 
 let args = CommandLine.arguments
 let PORT = UInt16(args.count > 1 ? args[1] : "45000") ?? 45000
+let bindIP = args.count > 3 ? args[3] : "0.0.0.0"
+let behindRelay = args.count == 5 && args[4] == "--relay"
 let DEVUID = (args.count > 2 ? args[2] : "BlackHole2ch_UID") as CFString
 
 var clientFD: Int32 = -1
@@ -479,7 +481,9 @@ func startSender(_ fd: Int32) {
             inflightBytes = chunkBytes
             inflightSince = writeStart
             sendCond.unlock()
-            let ok = writeRelayBlocks(fd, staging, chunkBytes)
+            let ok = behindRelay
+                ? writeRelayBlocks(fd, staging, chunkBytes)
+                : writeAll(fd, staging + 2, chunkBytes)
             let writeMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000
             sendCond.lock()
             inflightBytes = 0
@@ -1034,16 +1038,17 @@ func runSelfTest(only: String?) {
 struct HearCapture {
     static func main() {
         if args.contains("--self-test") {
-            if args.contains("--case=relay-capture") {
-                print("relay-capture-v1")
+            if args.contains("--case=network-capture") {
+                print("network-capture-v1")
                 return
             }
             runSelfTest(only: args.first { $0.hasPrefix("--case=") }.map { String($0.dropFirst(7)) })
             exit(0)
         }
 
-        guard args.count == 4, UInt16(args[1]) == PORT, PORT > 0, args[3] == "127.0.0.1" else {
-            FileHandle.standardError.write(Data("usage: hear-capture <port> <deviceUID> 127.0.0.1\n".utf8))
+        guard (args.count <= 4 || behindRelay), (!behindRelay || bindIP == "127.0.0.1"),
+              PORT > 0, (args.count < 2 || UInt16(args[1]) != nil) else {
+            FileHandle.standardError.write(Data("usage: hear-capture <port> <deviceUID> [<local IPv4> [--relay]]\n".utf8))
             exit(1)
         }
 
@@ -1063,7 +1068,10 @@ struct HearCapture {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = PORT.bigEndian
-        guard inet_pton(AF_INET, args[3], &addr.sin_addr) == 1 else { exit(1) }
+        guard inet_pton(AF_INET, bindIP, &addr.sin_addr) == 1 else {
+            FileHandle.standardError.write("invalid IPv4 bind address\n".data(using: .utf8)!)
+            exit(1)
+        }
         let bindRC = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(srv, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
@@ -1105,7 +1113,9 @@ struct HearCapture {
             setsockopt(fd, Int32(IPPROTO_TCP), TCP_KEEPCNT, &kaCnt, socklen_t(MemoryLayout<Int32>.size))
             var sndTimeout = timeval(tv_sec: 5, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+            if behindRelay {
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+            }
             clientFD = fd
             sendCond.lock()
             sendRing.reset()
