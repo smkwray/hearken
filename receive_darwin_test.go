@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,23 +118,37 @@ func TestMacAudioPathCommands(t *testing.T) {
 				t.Fatalf("capture args = %v, want %v", capture.Args[1:], want)
 			}
 			path = planAudio(roleHostPlayServe, policy, cfg)
+			const socket = "play.sock"
+			wantListen := "tcp://" + tc.bind + ":" + tc.playPort + "?listen=1&timeout=8000000"
+			if tc.encrypted {
+				path.relay.localSocket = socket
+				wantListen = "unix:" + socket
+			}
 			play, _ := app.buildCmd(ctx, path, cfg)
-			if play == nil || !slices.Contains(play.Args, "tcp://"+tc.bind+":"+tc.playPort+"?listen=1&timeout=8000000") {
+			if play == nil || !slices.Contains(play.Args, wantListen) ||
+				(tc.encrypted && !slices.Contains(play.Args, "-listen")) {
 				t.Fatalf("duplex player command = %v", play)
 			}
 			cfg.Direction = "clientToHost"
 			play, _ = app.buildCmd(ctx, path, cfg)
-			if !slices.Equal(play.Args[1:3], []string{tc.bind, tc.playPort}) {
+			wantPlayer := []string{tc.bind, tc.playPort, "8000", "1.000"}
+			if tc.encrypted {
+				wantPlayer = []string{"--unix", socket, "8000", "1.000", "--recv-buffer", "4096"}
+			}
+			if !slices.Equal(play.Args[1:], wantPlayer) {
 				t.Fatalf("receive-only player command = %v", play.Args)
 			}
 			cfg.Role, cfg.Direction = "client", "hostToClient"
 			path = planAudio(roleClientPlayDial, policy, cfg)
-			play, _ = app.buildCmd(ctx, path, cfg)
 			wantDial := "tcp://" + tc.peer + ":" + tc.capturePort + "?timeout=8000000"
 			if tc.mode == modeTailscale {
 				wantDial += "&local_addr=" + tc.bind
+			} else if tc.encrypted {
+				path.relay.localSocket = socket
+				wantDial = "unix:" + socket
 			}
-			if play == nil || !slices.Contains(play.Args, wantDial) {
+			play, _ = app.buildCmd(ctx, path, cfg)
+			if play == nil || !slices.Contains(play.Args, wantDial) || (tc.encrypted && slices.Contains(play.Args, "-listen")) {
 				t.Fatalf("dialing player command = %v", play)
 			}
 		})
@@ -265,5 +281,45 @@ func TestBusyControlPortLeavesAudioRunning(t *testing.T) {
 	defer a.mu.Unlock()
 	if !a.active || a.networkIssues["control"] != "" {
 		t.Fatal("control retry did not clear its status with audio still active")
+	}
+}
+
+func TestRelayUnixDialingPlayer(t *testing.T) {
+	public := testListen(t, false)
+	dir, err := os.MkdirTemp("", "hearken-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removePlaybackSocket(dir)
+	policy := linkPolicy{encrypted: true, key: testLinkKey}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := audioRelay{role: roleClientPlayDial, policy: policy, target: public.Addr().String(),
+		localSocket: filepath.Join(dir, "play"), readLimit: time.Second}
+	if err := r.listen(ctx, 0); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	a := &App{}
+	a.wg.Add(1)
+	go a.runRelay(ctx, r)
+	defer func() { cancel(); a.wg.Wait() }()
+
+	player, err := loopDial(ctx, "unix", r.localSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer player.Close()
+	peer, err := confirmLink(testAccept(t, public), policy.key, false, "hear", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := bytes.Repeat([]byte{42, 1, 27, 9}, 960)
+	if err := writeLink(peer, pcm); err != nil {
+		t.Fatal(err)
+	}
+	player.SetDeadline(time.Now().Add(time.Second))
+	got := make([]byte, len(pcm))
+	if _, err := io.ReadFull(player, got); err != nil || !bytes.Equal(got, pcm) {
+		t.Fatalf("Unix player did not receive the sealed peer's PCM: %v", err)
 	}
 }

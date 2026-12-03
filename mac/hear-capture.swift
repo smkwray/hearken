@@ -10,6 +10,7 @@ import AudioToolbox
 let args = CommandLine.arguments
 let PORT = UInt16(args.count > 1 ? args[1] : "45000") ?? 45000
 let bindIP = args.count > 3 ? args[3] : "0.0.0.0"
+let wireTest = args.count == 5 && args[4] == "--wire-test" && bindIP == "127.0.0.1"
 let behindRelay = args.count == 5 && args[4] == "--relay"
 let DEVUID = (args.count > 2 ? args[2] : "BlackHole2ch_UID") as CFString
 
@@ -209,6 +210,11 @@ func writeRelayBlocks(_ fd: Int32, _ staging: UnsafeMutableRawPointer, _ len: In
         off += count
     }
     return true
+}
+
+func writePCM(_ fd: Int32, _ staging: UnsafeMutableRawPointer, _ count: Int) -> Bool {
+    if behindRelay { return writeRelayBlocks(fd, staging, count) }
+    return writeAll(fd, staging + 2, count)
 }
 
 // --- decoupled sender ------------------------------------------------------
@@ -481,9 +487,7 @@ func startSender(_ fd: Int32) {
             inflightBytes = chunkBytes
             inflightSince = writeStart
             sendCond.unlock()
-            let ok = behindRelay
-                ? writeRelayBlocks(fd, staging, chunkBytes)
-                : writeAll(fd, staging + 2, chunkBytes)
+            let ok = writePCM(fd, staging, chunkBytes)
             let writeMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000
             sendCond.lock()
             inflightBytes = 0
@@ -1046,7 +1050,7 @@ struct HearCapture {
             exit(0)
         }
 
-        guard (args.count <= 4 || behindRelay), (!behindRelay || bindIP == "127.0.0.1"),
+        guard (args.count <= 4 || behindRelay || wireTest), (!behindRelay || bindIP == "127.0.0.1"),
               PORT > 0, (args.count < 2 || UInt16(args[1]) != nil) else {
             FileHandle.standardError.write(Data("usage: hear-capture <port> <deviceUID> [<local IPv4> [--relay]]\n".utf8))
             exit(1)
@@ -1115,6 +1119,15 @@ struct HearCapture {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
             if behindRelay {
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+            }
+            if wireTest {
+                // The wire fixture substitutes for CoreAudio only.
+                var staging = Data(repeating: 0, count: 2)
+                staging.append(FileHandle.standardInput.readDataToEndOfFile())
+                let count = staging.count - 2
+                let ok = staging.withUnsafeMutableBytes { writePCM(fd, $0.baseAddress!, count) }
+                close(fd)
+                exit(ok ? 0 : 1)
             }
             clientFD = fd
             sendCond.lock()

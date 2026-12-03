@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
@@ -38,7 +37,6 @@ var (
 type sealedConn struct {
 	net.Conn
 	rx, tx  linkCipher
-	reader  *bufio.Reader
 	size    [2]byte
 	rbuf    [frameMax + chacha20poly1305.Overhead]byte
 	wbuf    [2 + frameMax + chacha20poly1305.Overhead]byte
@@ -61,7 +59,7 @@ func (s *linkCipher) nextNonce() ([]byte, error) {
 }
 
 func (c *sealedConn) readFrame() ([]byte, error) {
-	if n, err := io.ReadFull(c.reader, c.size[:]); err != nil {
+	if n, err := io.ReadFull(c.Conn, c.size[:]); err != nil {
 		if n != 0 {
 			return nil, fmt.Errorf("%w: %w", errLinkCut, err)
 		}
@@ -71,7 +69,7 @@ func (c *sealedConn) readFrame() ([]byte, error) {
 	if n <= chacha20poly1305.Overhead || n > len(c.rbuf) {
 		return nil, errLinkSize
 	}
-	if _, err := io.ReadFull(c.reader, c.rbuf[:n]); err != nil {
+	if _, err := io.ReadFull(c.Conn, c.rbuf[:n]); err != nil {
 		return nil, fmt.Errorf("%w: %w", errLinkCut, err)
 	}
 	nonce, err := c.rx.nextNonce()
@@ -215,8 +213,6 @@ func confirmLink(c net.Conn, key [32]byte, first bool, channel string, timeout t
 		return nil, err
 	}
 	s := &sealedConn{Conn: c, rx: rev, tx: fwd}
-	// Pull the length and body together when TCP already has a complete frame.
-	s.reader = bufio.NewReaderSize(c, len(s.rbuf)+len(s.size))
 	if !first {
 		s.rx, s.tx = s.tx, s.rx
 	}

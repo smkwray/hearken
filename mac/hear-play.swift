@@ -121,27 +121,116 @@ final class Playout {
     }
 }
 
-let args = CommandLine.arguments
-guard args.count == 5, let port = UInt16(args[2]), port > 0,
+let rawArgs = CommandLine.arguments
+let wireTest = rawArgs.count > 2 && rawArgs.last == "--wire-test" && (rawArgs[1] == "127.0.0.1" || rawArgs[1] == "--unix")
+let args = wireTest ? Array(rawArgs.dropLast()) : rawArgs
+if Array(args.dropFirst()) == ["--self-test", "network-play"] {
+    print("network-play-v1")
+    exit(0)
+}
+let buffered = args.count == 7 && args[1] == "--unix" && args[5] == "--recv-buffer"
+guard (args.count == 5 || buffered),
       let timeoutMs = Int(args[3]), (2000...120000).contains(timeoutMs),
       let gain = Float(args[4]), (0...1).contains(gain) else {
-    finish("usage: hear-play <local IPv4> <port> <read timeout ms> <gain 0..1>")
+    finish("usage: hear-play <local IPv4> <port> <timeout ms> <gain> or hear-play --unix <path> <timeout ms> <gain> --recv-buffer <bytes>")
+}
+let receiveBuffer: Int32 = buffered ? (Int32(args[6]) ?? 0) : 0
+if buffered && !(1...65_536).contains(receiveBuffer) { finish("invalid receive buffer") }
+
+func limitReceiveBuffer(_ fd: Int32) -> Int32 {
+    var size = receiveBuffer
+    var length = socklen_t(MemoryLayout.size(ofValue: size))
+    guard setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, length) == 0,
+          getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, &length) == 0,
+          size > 0, size <= receiveBuffer * 2 else {
+        finish("could not limit loopback receive buffer")
+    }
+    return size
 }
 
-var address = sockaddr_in()
-address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-address.sin_family = sa_family_t(AF_INET)
-address.sin_port = port.bigEndian
-guard inet_pton(AF_INET, args[1], &address.sin_addr) == 1 else { finish("invalid local IPv4") }
-let listener = socket(AF_INET, SOCK_STREAM, 0)
-guard listener >= 0 else { finish("socket: \(String(cString: strerror(errno)))") }
-var yes: Int32 = 1
-guard setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes))) == 0,
-      withUnsafePointer(to: &address, { pointer in
-          pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-              bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-          }
-      }) == 0 else { finish("bind: \(String(cString: strerror(errno)))") }
+func bindPlayer() -> Int32 {
+    let fd = socket(buffered ? AF_UNIX : AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { finish("socket: \(String(cString: strerror(errno)))") }
+    let result: Int32
+    if buffered {
+        _ = limitReceiveBuffer(fd)
+        var local = sockaddr_un()
+        local.sun_family = sa_family_t(AF_UNIX)
+        let path = args[2].utf8CString
+        guard path.count <= MemoryLayout.size(ofValue: local.sun_path) else { finish("playback socket path too long") }
+        path.withUnsafeBytes { bytes in
+            withUnsafeMutableBytes(of: &local.sun_path) { $0.copyBytes(from: bytes) }
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.offset(of: \sockaddr_un.sun_path)! + path.count)
+        local.sun_len = UInt8(len)
+        result = withUnsafePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
+        }
+    } else {
+        guard let port = UInt16(args[2]), port > 0 else { finish("invalid port") }
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, args[1], &local.sin_addr) == 1 else { finish("invalid local IPv4") }
+        var yes: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes))) == 0
+        else { finish("setsockopt: \(String(cString: strerror(errno)))") }
+        result = withUnsafePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+    }
+    guard result == 0 else { finish("bind: \(String(cString: strerror(errno)))") }
+    return fd
+}
+
+let listener = bindPlayer()
+func acceptPlayer() -> Int32 {
+    guard listen(listener, 1) == 0 else { finish("listen: \(String(cString: strerror(errno)))") }
+    let peer = accept(listener, nil, nil)
+    guard peer >= 0 else { finish("accept: \(String(cString: strerror(errno)))") }
+    close(listener)
+    if buffered {
+        let size = limitReceiveBuffer(peer)
+        FileHandle.standardError.write(Data("loopback receive buffer=\(size)\n".utf8))
+    }
+    var timeout = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32(timeoutMs % 1000 * 1000))
+    guard setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0
+    else { finish("read timeout: \(String(cString: strerror(errno)))") }
+    return peer
+}
+
+func readPCM(_ fd: Int32, into samples: inout [Int16]) -> (Int, String?) {
+    var filled = 0
+    let count = samples.count * MemoryLayout<Int16>.size
+    let reason = samples.withUnsafeMutableBytes { raw -> String? in
+        while filled < count {
+            let n = recv(fd, raw.baseAddress!.advanced(by: filled), count - filled, 0)
+            if n > 0 { filled += n; continue }
+            if n < 0 && errno == EINTR { continue }
+            return n == 0 ? "peer closed" : String(cString: strerror(errno))
+        }
+        return nil
+    }
+    return (filled, reason)
+}
+
+let frames = 960
+var samples = [Int16](repeating: 0, count: frames * 2)
+if wireTest {
+    let peer = acceptPlayer()
+    while true {
+        let (count, end) = readPCM(peer, into: &samples)
+        if count > 0 {
+            samples.withUnsafeBytes { FileHandle.standardOutput.write(Data($0.prefix(count))) }
+        }
+        if let end = end {
+            close(peer)
+            exit(end == "peer closed" ? 0 : 1)
+        }
+    }
+}
+
 let rawTarget = ProcessInfo.processInfo.environment["BRIDGE_PLAYOUT_MS"] ?? "140"
 guard let targetMs = Int(rawTarget), (50...240).contains(targetMs) else {
     finish("BRIDGE_PLAYOUT_MS must be between 50 and 240 ms")
@@ -205,18 +294,10 @@ while playout.rendered.load() == 0 {
     guard DispatchTime.now().uptimeNanoseconds < ready else { finish("output did not start rendering") }
     usleep(5_000)
 }
-guard listen(listener, 1) == 0 else { finish("listen: \(String(cString: strerror(errno)))") }
-let peer = accept(listener, nil, nil)
-guard peer >= 0 else { finish("accept: \(String(cString: strerror(errno)))") }
-close(listener)
-var timeout = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32(timeoutMs % 1000 * 1000))
-guard setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0
-else { finish("read timeout: \(String(cString: strerror(errno)))") }
+let peer = acceptPlayer()
 
 // Device callbacks only copy/fade. All socket reads, telemetry, and backpressure
 // run here. The audio callback only reads from the bounded PCM queue.
-let frames = 960
-var samples = [Int16](repeating: 0, count: frames * 2)
 let reportMs = Int(ProcessInfo.processInfo.environment["BRIDGE_REPORT_MS"] ?? "") ?? 5000
 guard (100...60000).contains(reportMs) else { finish("BRIDGE_REPORT_MS must be between 100 and 60000") }
 var nextReport = DispatchTime.now().uptimeNanoseconds
@@ -235,18 +316,8 @@ func report() {
 }
 
 while true {
-    var filled = 0
-    let count = samples.count * MemoryLayout<Int16>.size
     let readStart = DispatchTime.now().uptimeNanoseconds
-    let end = samples.withUnsafeMutableBytes { raw -> String? in
-        while filled < count {
-            let n = recv(peer, raw.baseAddress!.advanced(by: filled), count - filled, 0)
-            if n > 0 { filled += n; continue }
-            if n < 0 && errno == EINTR { continue }
-            return n == 0 ? "peer closed" : String(cString: strerror(errno))
-        }
-        return nil
-    }
+    let (filled, end) = readPCM(peer, into: &samples)
     let now = DispatchTime.now().uptimeNanoseconds
     maxGapMs = max(maxGapMs, Int((now - readStart) / 1_000_000))
     if filled >= 4 {

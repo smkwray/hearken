@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -18,7 +19,7 @@ namespace AudioBridge {
   // bound + un-muted (WaveOutEvent/WAVE_MAPPER produced NO render session in this
   // windowless/scheduled-task context => silent "Playing"). [STAThread] + rooted
   // notification callback + reopen on device/session change.
-  // Usage: play.exe <host> <port> [gain [--bind <local IPv4>]]
+  // Usage: play.exe <host> <port> [gain [--bind <local IPv4> | --recv-buffer <bytes>]]
   class Play : IMMNotificationClient {
     static MMDeviceEnumerator en;
     static Play notifier;                 // keep callback rooted (not GC'd)
@@ -110,7 +111,10 @@ namespace AudioBridge {
       int port = args.Length > 1 ? int.Parse(args[1]) : 45000;
       if (args.Length > 2) { float g; if (float.TryParse(args[2], out g)) gGain = g < 0 ? 0 : (g > 1 ? 1 : g); }
       IPAddress source = args.Length == 5 && args[3] == "--bind" ? IPAddress.Parse(args[4]) : null;
-      if (args.Length > 3 && source == null) throw new ArgumentException("invalid playback network options");
+      bool buffered = args.Length == 5 && args[3] == "--recv-buffer" && host == "127.0.0.1";
+      if (args.Length > 3 && source == null && !buffered) throw new ArgumentException("invalid playback network options");
+      int receiveBuffer = buffered ? int.Parse(args[4]) : 0;
+      if (buffered && (receiveBuffer <= 0 || receiveBuffer > 65536)) throw new ArgumentException("invalid receive buffer");
       try { MediaFoundationApi.Startup(); } catch {}
       en = new MMDeviceEnumerator();
       notifier = new Play();
@@ -119,11 +123,18 @@ namespace AudioBridge {
       while (true) {
         try {
           using (var client = new TcpClient()) {
+            if (buffered) client.ReceiveBufferSize = receiveBuffer;
             if (source != null) {
               client.Client.Bind(new IPEndPoint(source, 0));
               client.Connect(IPAddress.Parse(host), port);
             } else {
               client.Connect(host, port);
+            }
+            if (buffered) {
+              client.ReceiveBufferSize = receiveBuffer;
+              int actual = client.ReceiveBufferSize;
+              if (actual <= 0 || actual > 2 * receiveBuffer) throw new IOException("could not limit loopback receive buffer");
+              Console.Error.WriteLine("loopback receive buffer=" + actual);
             }
             client.NoDelay = true;
             // Detect a dead / half-open link so the reconnect loop below actually

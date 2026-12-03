@@ -50,7 +50,16 @@ func (p linkPolicy) protect(c net.Conn, first bool, channel string) (net.Conn, e
 
 func loopOptions(_, _ string, c syscall.RawConn) error {
 	var optErr error
-	if err := c.Control(func(fd uintptr) { optErr = setLoopBuffers(fd) }); err != nil {
+	if err := c.Control(func(fd uintptr) {
+		optErr = setLoopBuffers(fd)
+		if optErr == nil {
+			var size int
+			size, optErr = effectiveReceiveBuffer(fd)
+			if optErr == nil && (size <= 0 || size > 2*loopBuffer) {
+				optErr = fmt.Errorf("unexpected loopback receive buffer: %d bytes", size)
+			}
+		}
+	}); err != nil {
 		return err
 	}
 	return optErr
@@ -61,9 +70,9 @@ func loopListen(ctx context.Context, port int) (net.Listener, error) {
 	return lc.Listen(ctx, "tcp4", address(loopIP, port))
 }
 
-func loopDial(ctx context.Context, target string) (net.Conn, error) {
+func loopDial(ctx context.Context, network, target string) (net.Conn, error) {
 	d := net.Dialer{Timeout: peerHandshake, Control: loopOptions}
-	c, err := d.DialContext(ctx, "tcp4", target)
+	c, err := d.DialContext(ctx, network, target)
 	if err == nil {
 		err = tuneLoop(c)
 		if err != nil {
@@ -76,7 +85,7 @@ func loopDial(ctx context.Context, target string) (net.Conn, error) {
 // Some TCP stacks reset sizing during the handshake for local endpoints.
 // Reapply the limits to the connected socket before any forwarding.
 func tuneLoop(c net.Conn) error {
-	rc, err := c.(*net.TCPConn).SyscallConn()
+	rc, err := c.(syscall.Conn).SyscallConn()
 	if err != nil {
 		return err
 	}
@@ -111,11 +120,12 @@ func (r role) channel() string {
 
 type audioRelay struct {
 	role
-	policy    linkPolicy
-	listener  net.Listener
-	target    string
-	sendKB    int
-	readLimit time.Duration
+	policy      linkPolicy
+	listener    net.Listener
+	target      string
+	localSocket string // Darwin playback uses a private Unix socket
+	sendKB      int
+	readLimit   time.Duration
 }
 
 type audioPath struct {
@@ -152,6 +162,9 @@ func (r *audioRelay) listen(ctx context.Context, childPort int) error {
 	var err error
 	if r.host() {
 		r.listener, err = r.policy.listen(ctx, r.publicPort())
+	} else if r.localSocket != "" {
+		lc := net.ListenConfig{Control: loopOptions}
+		r.listener, err = lc.Listen(ctx, "unix", r.localSocket)
 	} else {
 		r.listener, err = loopListen(ctx, childPort)
 	}
@@ -346,8 +359,12 @@ func (r audioRelay) connect(ctx context.Context, accepted net.Conn, ready func(b
 func (r audioRelay) connectChild(ctx context.Context) (net.Conn, error) {
 	deadline, cancel := context.WithTimeout(ctx, peerHandshake)
 	defer cancel()
+	network, target := "tcp4", r.target
+	if r.localSocket != "" {
+		network, target = "unix", r.localSocket
+	}
 	for {
-		c, err := loopDial(deadline, r.target)
+		c, err := loopDial(deadline, network, target)
 		if err == nil {
 			return c, nil
 		}

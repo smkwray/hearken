@@ -18,6 +18,10 @@ func setLoopBuffers(fd uintptr) error {
 	return unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, loopBuffer)
 }
 
+func effectiveReceiveBuffer(fd uintptr) (int, error) {
+	return unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+}
+
 func effectiveSendBuffer(fd uintptr) (int, error) {
 	return unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
 }

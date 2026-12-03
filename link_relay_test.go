@@ -8,7 +8,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -62,13 +65,50 @@ func testAccept(t *testing.T, l *net.TCPListener) *net.TCPConn {
 	return c
 }
 
+func testPlaybackListener(t *testing.T) net.Listener {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return testListen(t, true)
+	}
+	dir, err := os.MkdirTemp("", "hearken-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removePlaybackSocket(dir) })
+	lc := net.ListenConfig{Control: loopOptions}
+	l, err := lc.Listen(context.Background(), "unix", filepath.Join(dir, "play"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+func acceptPlayback(t *testing.T, l net.Listener) net.Conn {
+	t.Helper()
+	l.(interface{ SetDeadline(time.Time) error }).SetDeadline(time.Now().Add(4 * time.Second))
+	player, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { player.Close() })
+	if err := tuneLoop(player); err != nil {
+		t.Fatal(err)
+	}
+	return player
+}
+
 func testRelay(t *testing.T, r role, p linkPolicy, target net.Addr, sendKB int) (*App, net.Addr) {
 	t.Helper()
 	l := testListen(t, !r.host())
 	a := &App{}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.wg.Add(1)
-	go a.runRelay(ctx, audioRelay{role: r, policy: p, listener: l, target: target.String(), sendKB: sendKB, readLimit: 5 * time.Second})
+	relay := audioRelay{role: r, policy: p, listener: l, target: target.String(), sendKB: sendKB, readLimit: 5 * time.Second}
+	if target.Network() == "unix" {
+		relay.localSocket = target.String()
+	}
+	go a.runRelay(ctx, relay)
 	t.Cleanup(func() { cancel(); a.wg.Wait() })
 	return a, l.Addr()
 }
@@ -521,4 +561,133 @@ func TestRelayBackpressure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelayBackpressureFromStalledPlayer(t *testing.T) {
+	public := testListen(t, false)
+	local := testPlaybackListener(t)
+	p := linkPolicy{encrypted: true, key: testLinkKey}
+	r := audioRelay{role: roleHostPlayServe, policy: p, target: local.Addr().String(), readLimit: 5 * time.Second}
+	if local.Addr().Network() == "unix" {
+		r.localSocket = local.Addr().String()
+	}
+	peer := testDial(t, public.Addr(), 8*1024)
+	accepted := testAccept(t, public)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan relayStats, 1)
+	go func() {
+		s, _ := r.connect(ctx, accepted, func(bool) {})
+		done <- s
+	}()
+	sender, err := confirmLink(peer, p.key, false, "talk", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	player := acceptPlayback(t, local)
+	// The playback socket stays open without reading. Any stall must reach
+	// this public writer while the relay waits on the local socket.
+	sender.SetWriteDeadline(time.Now().Add(450 * time.Millisecond))
+	chunk := make([]byte, 3840)
+	var pushed int
+	for pushed < 2*1024*1024 {
+		if err = sender.writeFrame(chunk); err != nil {
+			break
+		}
+		pushed += len(chunk)
+	}
+	cancel()
+	s := <-done
+	rc, controlErr := player.(syscall.Conn).SyscallConn()
+	if controlErr != nil {
+		t.Fatal(controlErr)
+	}
+	var actual int
+	var optErr error
+	if err := rc.Control(func(fd uintptr) { actual, optErr = effectiveReceiveBuffer(fd) }); err != nil {
+		t.Fatal(err)
+	}
+	if optErr != nil {
+		t.Fatal(optErr)
+	}
+	t.Logf("stalled player: public wrote=%d PCM bytes, relay wrote=%d bytes (%d records), player rcvbuf at stall=%d bytes, local write blocked=%v",
+		pushed, s.bytes, s.frames, actual, s.maxWrite)
+	if actual <= 0 || actual > 2*loopBuffer || s.bytes > 4*loopBuffer {
+		t.Fatal("local playback socket queued beyond the configured buffer bounds")
+	}
+	if !isTimeout(err) || s.maxWrite < 100*time.Millisecond {
+		t.Fatalf("bounded local writes did not backpressure the public writer: %v", err)
+	}
+}
+
+type countedReads struct {
+	net.Conn
+	read int
+}
+
+func (c *countedReads) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.read += n
+	return n, err
+}
+
+func TestSealedReadStopsAtRecordBoundary(t *testing.T) {
+	public := testListen(t, false)
+	raw := testDial(t, public.Addr(), 0)
+	receiver := &countedReads{Conn: testAccept(t, public)}
+	type result struct {
+		c   *sealedConn
+		err error
+	}
+	confirmed := make(chan result, 1)
+	go func() {
+		c, err := confirmLink(raw, testLinkKey, false, "talk", time.Second)
+		confirmed <- result{c, err}
+	}()
+	secured, err := confirmLink(receiver, testLinkKey, true, "talk", time.Second)
+	res := <-confirmed
+	if err != nil || res.err != nil {
+		t.Fatalf("confirmation failed: %v, %v", err, res.err)
+	}
+	first, second := captureFrame(t, res.c, "frame one"), captureFrame(t, res.c, "frame two")
+	if err := writeLink(raw, append(bytes.Clone(first), second...)); err != nil {
+		t.Fatal(err)
+	}
+	secured.SetReadDeadline(time.Now().Add(time.Second))
+	before := receiver.read
+	if b, err := secured.readFrame(); err != nil || string(b) != "frame one" {
+		t.Fatalf("first record: %q %v", b, err)
+	}
+	if receiver.read-before != len(first) {
+		t.Fatalf("first read consumed %d bytes, record was %d", receiver.read-before, len(first))
+	}
+	if b, err := secured.readFrame(); err != nil || string(b) != "frame two" {
+		t.Fatalf("second record: %q %v", b, err)
+	}
+}
+
+func TestRelayPartialHelloTimesOutSilently(t *testing.T) {
+	local := testListen(t, true)
+	p := linkPolicy{encrypted: true, key: testLinkKey}
+	a, addr := testRelay(t, roleHostPlayServe, p, local.Addr(), 16)
+	peer := testDial(t, addr, 0)
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	var hello [helloSize]byte
+	if _, err := io.ReadFull(peer, hello[:]); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := writeLink(peer, hello[:helloSize/2]); err != nil {
+		t.Fatal(err)
+	}
+	requireSilentEOF(t, peer)
+	if elapsed := time.Since(start); elapsed < peerHandshake-300*time.Millisecond {
+		t.Fatalf("partial hello closed before its deadline: %v", elapsed)
+	}
+	noAcceptedChild(t, local)
+	waitFor(t, "hello timeout did not reach status", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.networkIssues[roleHostPlayServe.label()] == linkMismatch
+	})
 }

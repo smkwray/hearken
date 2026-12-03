@@ -32,6 +32,10 @@ func setLoopBuffers(fd uintptr) error {
 	return windows.SetsockoptInt(h, windows.SOL_SOCKET, windows.SO_SNDBUF, loopBuffer)
 }
 
+func effectiveReceiveBuffer(fd uintptr) (int, error) {
+	return windows.GetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_RCVBUF)
+}
+
 func effectiveSendBuffer(fd uintptr) (int, error) {
 	return windows.GetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_SNDBUF)
 }

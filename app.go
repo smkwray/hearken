@@ -179,6 +179,7 @@ type App struct {
 	migrationNote        string
 	networkIssues        map[string]string
 	runNetwork           linkPolicy
+	runSocketDir         string // private playback endpoint, owned by the bridge lifecycle
 	listening, streaming [4]bool
 
 	// life serializes bridge lifecycle transitions (start, stop, restart) and the
@@ -876,16 +877,27 @@ func (a *App) startLocked() string {
 			if err != nil || strings.TrimSpace(out) != "network-capture-v1" {
 				return fail("Update capture.exe for the selected network mode.")
 			}
-		case path.role == roleClientPlayDial && path.sourceIP != "":
-			if runtime.GOOS == "darwin" {
-				out, err := run(2*time.Second, ffmpegPath(), "-hide_banner", "-h", "protocol=tcp")
-				if err != nil || !strings.Contains(out, "-local_addr ") {
-					return fail("Update ffmpeg for Tailscale playback.")
-				}
-			} else {
-				out, err := run(2*time.Second, playExe(), "--self-test", "network-play")
+		case path.role.plays():
+			protocol, option, helper := "tcp", "", ""
+			if runtime.GOOS != "darwin" && (path.sourceIP != "" || path.relay != nil) {
+				helper = playExe()
+			} else if receiveOnlyMacHost(cfg) && path.relay != nil {
+				helper = filepath.Join(abDir(), "hear-play")
+			} else if path.sourceIP != "" {
+				option = "-local_addr "
+			} else if path.relay != nil {
+				protocol, option = "unix", "-timeout "
+			}
+			if helper != "" {
+				out, err := run(2*time.Second, helper, "--self-test", "network-play")
 				if err != nil || strings.TrimSpace(out) != "network-play-v1" {
-					return fail("Update play.exe for the selected network mode.")
+					return fail("Update " + filepath.Base(helper) + " for the selected network mode.")
+				}
+			}
+			if option != "" {
+				out, err := run(2*time.Second, ffmpegPath(), "-hide_banner", "-h", "protocol="+protocol)
+				if err != nil || !strings.Contains(out, option) {
+					return fail("Update ffmpeg for the selected network mode.")
 				}
 			}
 		}
@@ -893,6 +905,7 @@ func (a *App) startLocked() string {
 	a.disableLegacyServices() // migration: don't let old launchd/task fight us
 	ctx, cancel := context.WithCancel(context.Background())
 	var listening [4]bool
+	var socketDir string
 	abort := func(note string) string {
 		cancel()
 		for _, path := range paths {
@@ -900,10 +913,23 @@ func (a *App) startLocked() string {
 				path.relay.listener.Close()
 			}
 		}
+		removePlaybackSocket(socketDir)
 		return fail(note)
 	}
 	for _, path := range paths {
 		if path.relay != nil {
+			if runtime.GOOS == "darwin" && path.plays() {
+				// Darwin TCP can grow an explicitly sized receive buffer by
+				// hundreds of KiB. Local Unix streams avoid that window growth.
+				socketDir, err = os.MkdirTemp("", "hearken-")
+				if err != nil {
+					return abort("Could not create a private playback socket: " + err.Error())
+				}
+				path.relay.localSocket = filepath.Join(socketDir, "play")
+				if len(path.relay.localSocket) > 103 {
+					return abort("The temporary directory path is too long for the private playback socket.")
+				}
+			}
 			if err := path.relay.listen(ctx, path.port); err != nil {
 				return abort(fmt.Sprintf("Could not listen for %s: %v", path.channel(), err))
 			}
@@ -915,7 +941,7 @@ func (a *App) startLocked() string {
 	a.active = true
 	a.bridgeStart = time.Now()
 	a.note = "starting…"
-	a.listening, a.runNetwork = listening, policy
+	a.listening, a.runNetwork, a.runSocketDir = listening, policy, socketDir
 	a.networkIssues = make(map[string]string)
 	a.mu.Unlock()
 
@@ -968,6 +994,8 @@ func (a *App) stopLocked() string {
 	}
 	a.reconcileTakeoverLocked() // give the keys and speakers back before waiting
 	a.wg.Wait()
+	removePlaybackSocket(a.runSocketDir)
+	a.runSocketDir = ""
 	a.keyCh, a.runPeer, a.runContext = nil, "", nil
 	a.closeLinkControl()
 	a.mu.Lock()
@@ -976,6 +1004,13 @@ func (a *App) stopLocked() string {
 	a.mu.Unlock()
 	a.flushConfigSave()
 	return "Stopped"
+}
+
+func removePlaybackSocket(dir string) {
+	if dir != "" {
+		os.Remove(filepath.Join(dir, "play"))
+		os.Remove(dir)
+	}
 }
 
 // backoff limits for a failing leg.
@@ -1108,7 +1143,18 @@ func (a *App) supervise(ctx context.Context, path audioPath, cfg Config) {
 		if ctx.Err() != nil {
 			return
 		}
-		cmd, retryable := a.buildCmd(ctx, path, cfg)
+		var cmd *exec.Cmd
+		retryable := true
+		var err error
+		if r.host() && path.relay != nil && path.relay.localSocket != "" {
+			// The previous player is reaped before its private socket is reused.
+			err = os.Remove(path.relay.localSocket)
+		}
+		if err == nil || os.IsNotExist(err) {
+			cmd, retryable = a.buildCmd(ctx, path, cfg)
+		} else {
+			a.setNetworkIssue(r.label(), "Could not reopen the private playback socket: "+err.Error())
+		}
 		if cmd == nil {
 			if !retryable {
 				// Unimplemented role for this OS (a stubbed same-OS cell). Don't spin.
@@ -1130,7 +1176,7 @@ func (a *App) supervise(ctx context.Context, path audioPath, cfg Config) {
 		d, _ := os.UserConfigDir()
 		lp := filepath.Join(d, "hearken", "hearken.log")
 		started := time.Now()
-		err := a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP, takesLiveGain(r, cfg))
+		err = a.runChildWithTelemetry(cmd, lp, r, generation, cfg.PeerIP, takesLiveGain(r, cfg))
 		logf("supervise role=%s generation=%d exited after %v err=%v", r.label(), generation, time.Since(started).Round(time.Millisecond), err)
 		if ctx.Err() != nil {
 			return
@@ -1163,14 +1209,21 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 	// macPlay builds an ffmpeg playback leg, refusing to launch when the real output
 	// device cannot be resolved — a guessed index lands on an input-only device and
 	// ffmpeg dies instantly, which is precisely the loop this must not start.
-	macPlay := func(input string) (*exec.Cmd, bool) {
+	macPlay := func() (*exec.Cmd, bool) {
 		idx := a.realOutputIndex()
 		if idx == "" {
 			logf("role=%d: no real output device resolvable — deferring playback leg", r)
 			return nil, true
 		}
 		logf("role=%d: playback output device index=%s", r, idx)
-		return ffmpegPlay(ctx, input, idx, gainArg(cfg)), true
+		if path.relay != nil && path.relay.localSocket != "" {
+			options := []string{"-timeout", strconv.Itoa(peerTimeoutUs(cfg) / 1000)}
+			if path.host() {
+				options = []string{"-listen", "1"} // wait indefinitely for the first peer
+			}
+			return ffmpegPlay(ctx, "unix:"+path.relay.localSocket, idx, gainArg(cfg), options...), true
+		}
+		return ffmpegPlay(ctx, ffmpegTCPInput(path, cfg), idx, gainArg(cfg)), true
 	}
 
 	switch r {
@@ -1200,8 +1253,12 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 				a.mu.Lock()
 				gain := playGain(a.cfg, a.linkMuted) // current, not the config captured at Start
 				a.mu.Unlock()
-				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), path.ip,
-					port, strconv.Itoa(peerTimeoutUs(cfg)/1000), gain)
+				args := []string{path.ip, port, strconv.Itoa(peerTimeoutUs(cfg) / 1000), gain}
+				if path.relay != nil && path.relay.localSocket != "" {
+					args[0], args[1] = "--unix", path.relay.localSocket
+					args = append(args, "--recv-buffer", strconv.Itoa(loopBuffer))
+				}
+				cmd := exec.CommandContext(ctx, filepath.Join(abDir(), "hear-play"), args...)
 				cmd.Env = append(os.Environ(), fmt.Sprintf("BRIDGE_PLAYOUT_MS=%d", macPlayoutMs(cfg.PlayoutMs)))
 				return cmd, true
 			}
@@ -1211,7 +1268,7 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 			// client wedges the single-accept listener and every redial is refused.
 			// It is configurable because when NO peer is connected this fires on every
 			// cycle, and a short value turns that into a permanent relaunch loop.
-			return macPlay(ffmpegTCPInput(path, cfg))
+			return macPlay()
 		}
 		// TODO(win-host): play.exe needs a server mode:
 		//   play.exe --listen <port>  (accept TCP -> WASAPI render to current default device)
@@ -1225,11 +1282,13 @@ func (a *App) buildCmd(ctx context.Context, path audioPath, cfg Config) (*exec.C
 			args := []string{path.ip, port, gainArg(cfg)}
 			if path.sourceIP != "" {
 				args = append(args, "--bind", path.sourceIP)
+			} else if path.relay != nil {
+				args = append(args, "--recv-buffer", strconv.Itoa(loopBuffer))
 			}
 			return exec.CommandContext(ctx, playExe(), args...), true
 		}
 		// Mac client: ffmpeg dials the host and plays to the real output device.
-		return macPlay(ffmpegTCPInput(path, cfg))
+		return macPlay()
 
 	case roleClientCapDial: // dial talkPort, send my captured audio
 		if !mac {
@@ -1261,16 +1320,16 @@ func ffmpegTCPInput(path audioPath, cfg Config) string {
 	return input
 }
 
-// ffmpegPlay reads s16le/48k/stereo from a TCP input (dial "tcp://host:port" or
-// listen "tcp://127.0.0.1:port?listen=1") and renders it to the macOS audiotoolbox
-// device, applying playback gain (0.000–1.000) when below unity.
-func ffmpegPlay(ctx context.Context, input, deviceIdx, gain string) *exec.Cmd {
+// ffmpegPlay reads s16le/48k/stereo from a socket and renders it to the macOS
+// audiotoolbox device, applying playback gain (0.000–1.000) when below unity.
+func ffmpegPlay(ctx context.Context, input, deviceIdx, gain string, inputOptions ...string) *exec.Cmd {
 	args := []string{
 		"-hide_banner", "-loglevel", "warning", "-nostdin",
 		"-fflags", "nobuffer", "-flags", "low_delay",
 		"-f", "s16le", "-ar", "48000", "-ch_layout", "stereo",
-		"-i", input,
 	}
+	args = append(args, inputOptions...)
+	args = append(args, "-i", input)
 	if gain != "" && gain != "1.000" {
 		args = append(args, "-af", "volume="+gain)
 	}
