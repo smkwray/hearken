@@ -26,12 +26,28 @@ export function MarkGlitch() {
   return window['go']['main']['App']['MarkGlitch']();
 }
 
+export function NewPairingCode() {
+  return window['go']['main']['App']['NewPairingCode']();
+}
+
+export function PairingCode() {
+  return window['go']['main']['App']['PairingCode']();
+}
+
 export function SetAutoStart(arg1) {
   return window['go']['main']['App']['SetAutoStart'](arg1);
 }
 
 export function SetDirection(arg1) {
   return window['go']['main']['App']['SetDirection'](arg1);
+}
+
+export function SetNetwork(arg1, arg2) {
+  return window['go']['main']['App']['SetNetwork'](arg1, arg2);
+}
+
+export function SetPairingCode(arg1) {
+  return window['go']['main']['App']['SetPairingCode'](arg1);
 }
 
 export function SetPeerIP(arg1) {

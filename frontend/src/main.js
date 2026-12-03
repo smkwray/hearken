@@ -1,5 +1,7 @@
 import './style.css';
-import { GetStatus, SetPeerIP, SetDirection, SetRole, SetVolume, ApplyParams, Toggle, Verify, MarkGlitch, SetAutoStart, SetVolumeKeys, DiscoverPeers } from '../wailsjs/go/main/App';
+import { GetStatus, SetPeerIP, SetDirection, SetRole, SetVolume, ApplyParams, Toggle, Verify, MarkGlitch, SetAutoStart, SetVolumeKeys, DiscoverPeers, SetNetwork, PairingCode, SetPairingCode, NewPairingCode } from '../wailsjs/go/main/App';
+
+import { ClipboardSetText } from '../wailsjs/runtime/runtime';
 
 const app = document.querySelector('#app');
 app.innerHTML = `
@@ -20,10 +22,33 @@ app.innerHTML = `
       <button data-role="client">Client</button>
     </div>
 
+    <div class="network-settings">
+      <div class="network-row">
+        <label for="network">Network</label>
+        <select id="network" disabled>
+          <option value="tailscale">Tailscale</option>
+          <option value="local">Local network</option>
+        </select>
+        <label class="chk" id="encrypt-row" hidden><input type="checkbox" id="encrypt"> Encrypt</label>
+      </div>
+      <div id="host-code" hidden>
+        <code id="code"></code>
+        <div class="network-row">
+          <button class="btn ghost sm" id="copy-code">Copy</button>
+          <button class="btn ghost sm" id="new-code">New code</button>
+        </div>
+      </div>
+      <div class="iprow" id="client-code" hidden>
+        <label class="lbl" for="pair-input">Pairing code</label>
+        <input id="pair-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste host code"/>
+        <button class="btn sm" id="pair-save">Save</button>
+      </div>
+    </div>
+
     <div class="iprow">
-      <span class="lbl">Peer IP</span>
+      <label class="lbl" for="ip">Peer IP</label>
       <input id="ip" type="text" inputmode="decimal" placeholder="100.x.y.z (the other machine)" autocomplete="off" spellcheck="false"/>
-      <button class="btn sm" id="scan" title="Find hearken hosts on your Tailscale or LAN. Only listening hosts appear; a client dials out and is never discoverable.">Scan</button>
+      <button class="btn sm" id="scan" title="Find listening hosts on the selected network.">Scan</button>
       <button class="btn sm" id="ipsave">Save</button>
     </div>
     <div class="peers" id="peers" hidden></div>
@@ -67,11 +92,28 @@ app.innerHTML = `
 
 const $ = (id) => document.getElementById(id);
 const setPill = (el, ok, na) => { el.classList.toggle('ok', !!ok && !na); el.classList.toggle('na', !!na); el.classList.toggle('bad', !ok && !na); };
-const msg = (t) => { $('msg').textContent = t; };
+let actionNote = '';
+const msg = (t) => {
+  actionNote = t;
+  $('msg').textContent = networkIssue || t;
+};
 const sv = () => { $('snd-v').textContent = $('snd').value + ' KB'; $('cap-v').textContent = $('cap').value + ' ms'; $('peert-v').textContent = ($('peert').value / 1000) + ' s'; };
 ['snd', 'cap', 'peert'].forEach((id) => $(id).addEventListener('input', sv));
 
 let isWin = false, ipFocused = false, touched = false;
+let networkBusy = false, networkIssue = '', migrationShown = false;
+const networkControls = ['network', 'encrypt', 'copy-code', 'new-code', 'pair-save'];
+function lockNetwork(locked) {
+  networkBusy = locked;
+  networkControls.forEach((id) => $(id).disabled = locked);
+}
+async function updateNetwork(action) {
+  if (networkBusy) return;
+  lockNetwork(true);
+  try { msg(await action()); } catch { msg('Could not save network settings.'); }
+  finally { lockNetwork(false); }
+  await refresh();
+}
 $('ip').addEventListener('focus', () => ipFocused = true);
 $('ip').addEventListener('blur', () => ipFocused = false);
 ['snd', 'cap', 'peert'].forEach((id) => $(id).addEventListener('input', () => touched = true));
@@ -83,11 +125,27 @@ async function refresh() {
   $('ping').textContent = s.pingMs >= 0 ? ` · ${s.pingMs} ms` : '';
   if (!ipFocused && s.peerIP) $('ip').value = s.peerIP;
 
-  // this device's own address(es) — read off onto the other machine
-  const ips = [];
-  if (s.selfTailscaleIP) ips.push('TS ' + s.selfTailscaleIP);
-  if (s.selfLANIP) ips.push('LAN ' + s.selfLANIP);
-  $('selfip').textContent = ips.length ? 'Others reach this device at:  ' + ips.join('   ·   ') : '';
+  const local = s.networkMode === 'local';
+  const selfIP = local ? s.selfLANIP : s.selfTailscaleIP;
+  $('selfip').textContent = selfIP ? 'This device: ' + selfIP : '';
+  $('ip').placeholder = local ? 'Host LAN address' : 'Host Tailscale IPv4';
+  if (!networkBusy) {
+    $('network').disabled = false;
+    $('network').value = s.networkMode;
+    $('encrypt-row').hidden = !local;
+    $('encrypt').checked = s.encrypt;
+    const pairedHost = local && s.encrypt && s.role === 'host';
+    $('host-code').hidden = !pairedHost;
+    $('client-code').hidden = !(local && s.encrypt && s.role === 'client');
+    $('pair-input').placeholder = s.paired ? 'Code saved' : 'Paste host code';
+    $('code').textContent = pairedHost ? await PairingCode() : '';
+  }
+  networkIssue = s.networkIssue || '';
+  if (!migrationShown && s.migrationNote && !networkIssue) {
+    actionNote = s.migrationNote;
+    migrationShown = true;
+  }
+  msg(actionNote);
 
   // deps banner
   if (s.missingDeps && s.missingDeps.length) {
@@ -106,16 +164,19 @@ async function refresh() {
   // peer gets connection-refused with nothing on either screen explaining it.
   const peerLabel = s.peer || 'the peer';
   let reach = '', reachInfo = false;
-  if (s.role === 'host' && !s.active) {
+  const ports = s.direction === 'win2mac' || s.direction === 'clientToHost' ? '45001'
+    : s.direction === 'mac2win' || s.direction === 'hostToClient' ? '45000' : '45000 and 45001';
+  if (s.networkIssue) {
+    // The note line gives the specific reason the connection is unavailable.
+  } else if (s.role === 'host' && !s.active) {
     reach = `⚠ Not listening. ${peerLabel} cannot connect until you press Start`
       + (s.autoStart ? '.' : ', and “Start bridge automatically on launch” is off.');
   } else if (s.role === 'host' && !s.peerConnected) {
-    const at = s.selfTailscaleIP || s.selfLANIP;
-    reach = `Listening on ${at ? at + ':45000' : 'port 45000'}. Waiting for ${peerLabel} to dial in.`;
+    reach = `Listening on ${ports}. Waiting for ${peerLabel}.`;
     reachInfo = true;
   } else if (s.role === 'client' && !s.peerConnected && s.peerIP) {
     reach = s.pingMs >= 0
-      ? `⚠ ${s.peerIP} is reachable but nothing is listening on 45000. Press Start on the host.`
+      ? '⚠ Waiting for the audio connection. Check that the bridge is running on the host.'
       : `⚠ Cannot reach ${s.peerIP}. Check the address, Tailscale, and the host's firewall.`;
   }
   $('reach').hidden = !reach;
@@ -134,9 +195,13 @@ async function refresh() {
   $('rolebadge').textContent = s.role ? ' · ' + s.role : '';
 
   // Send/Capture and peer timeout are source-side policy.
-  $('snd').disabled = isWin; $('cap').disabled = isWin;
+  const sends = s.role === 'host'
+    ? s.direction !== 'win2mac' && s.direction !== 'clientToHost'
+    : s.direction !== 'mac2win' && s.direction !== 'hostToClient';
+  $('snd').disabled = !sends;
+  $('cap').disabled = isWin;
   $('peert').disabled = isWin;
-  $('snd').closest('.slider').classList.toggle('disabled', isWin);
+  $('snd').closest('.slider').classList.toggle('disabled', !sends);
   $('cap').closest('.slider').classList.toggle('disabled', isWin);
   $('peert').closest('.slider').classList.toggle('disabled', isWin);
   $('autostart').checked = !!s.autoStart;
@@ -166,11 +231,25 @@ async function refresh() {
   });
 }
 
+$('network').addEventListener('change', () => updateNetwork(() => SetNetwork($('network').value, $('encrypt').checked)));
+$('encrypt').addEventListener('change', () => updateNetwork(() => SetNetwork($('network').value, $('encrypt').checked)));
+$('copy-code').addEventListener('click', async () => {
+  try { await ClipboardSetText($('code').textContent); msg('Pairing code copied.'); }
+  catch { msg('Could not copy the pairing code.'); }
+});
+$('new-code').addEventListener('click', () => updateNetwork(NewPairingCode));
+$('pair-save').addEventListener('click', () => updateNetwork(async () => {
+  const result = await SetPairingCode($('pair-input').value);
+  if (!result.startsWith('Invalid pairing code')) $('pair-input').value = '';
+  return result;
+}));
+$('pair-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('pair-save').click(); });
+
 $('power').addEventListener('click', async () => { msg('…'); msg(await Toggle()); setTimeout(refresh, 700); });
 $('ipsave').addEventListener('click', async () => { msg('saving IP…'); msg(await SetPeerIP($('ip').value)); ipFocused = false; setTimeout(refresh, 700); });
 $('ip').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('ipsave').click(); });
 $('scan').addEventListener('click', async () => {
-  msg('scanning Tailscale + LAN…');
+  msg('scanning…');
   let peers = [];
   try { peers = await DiscoverPeers(); } catch (e) { msg('scan failed: ' + e); return; }
   const box = $('peers');

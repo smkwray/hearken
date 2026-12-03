@@ -12,6 +12,8 @@ export namespace main {
 	    peerTimeoutMs: number;
 	    autoStart: boolean;
 	    volumeKeys: boolean;
+	    networkMode: string;
+	    encrypt: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Config(source);
@@ -30,6 +32,8 @@ export namespace main {
 	        this.peerTimeoutMs = source["peerTimeoutMs"];
 	        this.autoStart = source["autoStart"];
 	        this.volumeKeys = source["volumeKeys"];
+	        this.networkMode = source["networkMode"];
+	        this.encrypt = source["encrypt"];
 	    }
 	}
 	export class PeerInfo {
@@ -49,6 +53,11 @@ export namespace main {
 	    }
 	}
 	export class Status {
+	    networkMode: string;
+	    encrypt: boolean;
+	    paired: boolean;
+	    networkIssue: string;
+	    migrationNote: string;
 	    os: string;
 	    self: string;
 	    peer: string;
@@ -87,6 +96,11 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.networkMode = source["networkMode"];
+	        this.encrypt = source["encrypt"];
+	        this.paired = source["paired"];
+	        this.networkIssue = source["networkIssue"];
+	        this.migrationNote = source["migrationNote"];
 	        this.os = source["os"];
 	        this.self = source["self"];
 	        this.peer = source["peer"];

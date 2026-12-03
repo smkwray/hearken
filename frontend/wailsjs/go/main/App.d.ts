@@ -14,9 +14,17 @@ export function GetStatus():Promise<main.Status>;
 
 export function MarkGlitch():Promise<string>;
 
+export function NewPairingCode():Promise<string>;
+
+export function PairingCode():Promise<string>;
+
 export function SetAutoStart(arg1:boolean):Promise<string>;
 
 export function SetDirection(arg1:string):Promise<string>;
+
+export function SetNetwork(arg1:string,arg2:boolean):Promise<string>;
+
+export function SetPairingCode(arg1:string):Promise<string>;
 
 export function SetPeerIP(arg1:string):Promise<string>;
 
