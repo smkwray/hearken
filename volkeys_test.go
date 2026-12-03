@@ -91,7 +91,10 @@ func startReceiver(t *testing.T, pct int) (*App, *lineSink, context.CancelFunc) 
 	rx.setLinkIn(sink)
 	ctx, cancel := context.WithCancel(context.Background())
 	rx.wg.Add(1)
-	go rx.serveLinkControl(ctx, ln, linkPolicy{})
+	go func() {
+		defer rx.wg.Done()
+		rx.serveLinkControl(ctx, ln, linkPolicy{})
+	}()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
@@ -126,7 +129,7 @@ func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
 		{keyVolDown, 35, false, "gain 0.350"}, // a volume key unmutes, as the OS keys do
 	}
 	for _, s := range steps {
-		pct, muted, err := tx.linkCommand("127.0.0.1", keyCommand(s.k))
+		pct, muted, err := tx.linkCommand(context.Background(), "127.0.0.1", keyCommand(s.k))
 		if err != nil {
 			t.Fatalf("key %d: %v", s.k, err)
 		}
@@ -147,16 +150,16 @@ func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
 
 	// A change made on the receiver is what the sender's next poll reports.
 	rx.adjustLink("set 60")
-	if pct, _, _ := tx.linkCommand("127.0.0.1", "get"); pct != 60 {
+	if pct, _, _ := tx.linkCommand(context.Background(), "127.0.0.1", "get"); pct != 60 {
 		t.Fatalf("sender sees %d after the receiver set 60", pct)
 	}
-	if pct, _, _ := tx.linkCommand("127.0.0.1", "step 50"); pct != 100 {
+	if pct, _, _ := tx.linkCommand(context.Background(), "127.0.0.1", "step 50"); pct != 100 {
 		t.Fatalf("step past the top gave %d, want 100", pct)
 	}
-	if pct, _, _ := tx.linkCommand("127.0.0.1", "set -4"); pct != 0 {
+	if pct, _, _ := tx.linkCommand(context.Background(), "127.0.0.1", "set -4"); pct != 0 {
 		t.Fatalf("set below zero gave %d, want 0", pct)
 	}
-	if _, _, err := tx.linkCommand("127.0.0.1", "louder please"); err == nil {
+	if _, _, err := tx.linkCommand(context.Background(), "127.0.0.1", "louder please"); err == nil {
 		t.Fatal("an unknown command was accepted")
 	}
 	if rx.cfg.VolumePct != 0 || rx.linkMuted || sink.last() != "gain 0.000" {
@@ -164,7 +167,7 @@ func TestSenderKeysChangeTheReceiversLiveVolume(t *testing.T) {
 	}
 
 	// The receiver persists the volume, so it survives its own restart.
-	tx.linkCommand("127.0.0.1", "set 45")
+	tx.linkCommand(context.Background(), "127.0.0.1", "set 45")
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var saved Config
@@ -262,7 +265,7 @@ func TestLinkCommandDoesNotReplayMutation(t *testing.T) {
 		mu.Lock()
 		applied, dropNext = 0, true
 		mu.Unlock()
-		_, _, err := tx.linkCommand("127.0.0.1", cmd)
+		_, _, err := tx.linkCommand(context.Background(), "127.0.0.1", cmd)
 		if err == nil {
 			t.Fatalf("%s: a lost reply was reported as confirmed", cmd)
 		}
@@ -592,7 +595,10 @@ func receiverAt(t *testing.T, pct int) (*App, string) {
 	rx.cfg.VolumePct = pct
 	ctx, cancel := context.WithCancel(context.Background())
 	rx.wg.Add(1)
-	go rx.serveLinkControl(ctx, ln, linkPolicy{})
+	go func() {
+		defer rx.wg.Done()
+		rx.serveLinkControl(ctx, ln, linkPolicy{})
+	}()
 	waitFor(t, "receiver never listened", func() bool {
 		c, err := net.Dial("tcp4", addr)
 		if err == nil {
@@ -617,10 +623,10 @@ func TestLinkControlStaysWithSelectedPeer(t *testing.T) {
 
 	tx := NewApp()
 	tx.cfg.Role, tx.cfg.Direction = "client", "clientToHost"
-	if pct, _, err := tx.linkCommand("A", "get"); err != nil || pct != 35 {
+	if pct, _, err := tx.linkCommand(context.Background(), "A", "get"); err != nil || pct != 35 {
 		t.Fatalf("A: %d %v", pct, err)
 	}
-	if pct, _, err := tx.linkCommand("B", "set 80"); err != nil || pct != 80 || rxB.cfg.VolumePct != 80 {
+	if pct, _, err := tx.linkCommand(context.Background(), "B", "set 80"); err != nil || pct != 80 || rxB.cfg.VolumePct != 80 {
 		t.Fatalf("command for B went elsewhere: reply %d, B has %d, err %v", pct, rxB.cfg.VolumePct, err)
 	}
 	if rxA.cfg.VolumePct != 35 {
@@ -630,6 +636,7 @@ func TestLinkControlStaysWithSelectedPeer(t *testing.T) {
 	// A slider request issued while a peer change is in progress waits for it and
 	// then controls the new run's host.
 	tx.runPeer = "A"
+	tx.runContext = context.Background()
 	tx.life.Lock() // a transition is in progress
 	done := make(chan string)
 	go func() { done <- tx.SetVolume(60) }()

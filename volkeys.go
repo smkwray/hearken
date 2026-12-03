@@ -176,10 +176,29 @@ func (a *App) flushConfigSave() {
 	}
 }
 
+// runLinkControl owns its listener independently of the audio legs.
+func (a *App) runLinkControl(ctx context.Context, p linkPolicy) {
+	defer a.wg.Done()
+	for ctx.Err() == nil {
+		ln, err := p.listen(ctx, linkCtlPort)
+		if err == nil {
+			a.setNetworkIssue("control", "")
+			a.serveLinkControl(ctx, ln, p)
+		} else {
+			a.setNetworkIssue("control", fmt.Sprintf("Link volume unavailable: could not listen on port %d.", linkCtlPort))
+			logf("event=link_control_unavailable error=%v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
 // Each link-control connection uses the same network mode as the audio
 // listeners in this run.
 func (a *App) serveLinkControl(ctx context.Context, ln net.Listener, p linkPolicy) {
-	defer a.wg.Done()
 	defer ln.Close()
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
@@ -250,7 +269,10 @@ func (a *App) controlFailure(ctx context.Context, err error) {
 
 // linkExchange sends one command on the control connection, dialing if needed.
 // sent reports whether any of the command may have reached the receiver.
-func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err error) {
+func (a *App) linkExchange(ctx context.Context, peer, cmd string) (pct int, muted, sent bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, false, err
+	}
 	if a.ctlConn != nil && a.ctlPeer != peer { // never send to a host other than the one asked for
 		a.ctlConn.Close()
 		a.ctlConn = nil
@@ -259,16 +281,18 @@ func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err err
 	p := a.runNetwork
 	a.mu.Unlock()
 	if a.ctlConn == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		c, err := p.dial(ctx, linkCtlTarget(peer))
+		dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		c, err := p.dial(dialCtx, linkCtlTarget(peer))
 		cancel()
 		if err != nil {
 			return 0, false, false, err
 		}
+		stop := context.AfterFunc(ctx, func() { c.Close() })
 		secured, err := p.protect(c, true, "control")
+		stop()
 		if err != nil {
 			c.Close()
-			a.controlFailure(context.Background(), err)
+			a.controlFailure(ctx, err)
 			if isTimeout(err) {
 				err = fmt.Errorf("%w: %w", errLinkMode, err)
 			}
@@ -276,7 +300,13 @@ func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err err
 		}
 		a.ctlConn, a.ctlReader, a.ctlPeer = secured, bufio.NewReader(secured), peer
 	}
-	a.ctlConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+	conn := a.ctlConn
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	if err := ctx.Err(); err != nil {
+		return 0, false, false, err
+	}
+	conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 	var line string
 	if _, err = io.WriteString(a.ctlConn, cmd+"\n"); err == nil {
 		if line, err = a.ctlReader.ReadString('\n'); err == nil {
@@ -287,7 +317,7 @@ func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err err
 		a.ctlConn.Close()
 		a.ctlConn = nil
 		if p.encrypted && !isTimeout(err) {
-			a.controlFailure(context.Background(), err)
+			a.controlFailure(ctx, err)
 		}
 	} else {
 		a.setNetworkIssue("control", "")
@@ -301,17 +331,20 @@ func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err err
 // resent, since resending "mute" would undo it and resending a step would double
 // it; the view is refreshed with a "get" instead and the change reported as
 // unconfirmed.
-func (a *App) linkCommand(peer, cmd string) (pct int, muted bool, err error) {
+func (a *App) linkCommand(ctx context.Context, peer, cmd string) (pct int, muted bool, err error) {
 	a.ctlMu.Lock()
 	defer a.ctlMu.Unlock()
-	pct, muted, sent, err := a.linkExchange(peer, cmd)
-	if err != nil && !linkProtocolError(err) && (!sent || cmd == "get") {
-		pct, muted, _, err = a.linkExchange(peer, cmd)
+	pct, muted, sent, err := a.linkExchange(ctx, peer, cmd)
+	if ctx.Err() == nil && err != nil && !linkProtocolError(err) && (!sent || cmd == "get") {
+		pct, muted, _, err = a.linkExchange(ctx, peer, cmd)
+	}
+	if ctx.Err() != nil {
+		return 0, false, ctx.Err()
 	}
 	view, viewErr := err == nil, err
 	if err != nil && cmd != "get" {
 		if sent {
-			if p, m, _, gerr := a.linkExchange(peer, "get"); gerr == nil {
+			if p, m, _, gerr := a.linkExchange(ctx, peer, "get"); gerr == nil {
 				pct, muted, view, viewErr = p, m, true, nil
 			}
 		}
@@ -343,7 +376,7 @@ func (a *App) closeLinkControl() {
 func (a *App) pollLinkVolume(ctx context.Context, peer string) {
 	defer a.wg.Done()
 	for {
-		a.linkCommand(peer, "get")
+		a.linkCommand(ctx, peer, "get")
 		select {
 		case <-ctx.Done():
 			return
@@ -375,7 +408,7 @@ func (a *App) forwardVolumeKeys(ctx context.Context, peer string, keys <-chan vo
 			if ctx.Err() != nil {
 				return
 			}
-			if _, _, err := a.linkCommand(peer, keyCommand(k)); err != nil {
+			if _, _, err := a.linkCommand(ctx, peer, keyCommand(k)); err != nil {
 				logf("event=link_volume_key_failed key=%d error=%v", k, err)
 			}
 		}

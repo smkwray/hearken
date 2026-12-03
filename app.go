@@ -166,10 +166,11 @@ type App struct {
 	ctlMu       sync.Mutex
 	ctlConn     net.Conn // sender: link-control connection to the receiver (guarded by ctlMu)
 	ctlReader   *bufio.Reader
-	ctlPeer     string      // the host ctlConn is connected to (guarded by ctlMu)
-	ctlOK       atomic.Bool // sender: the receiver answered the last link-control command
-	keyCh       chan volKey // this bridge run's queue of taken volume keys (guarded by life)
-	runPeer     string      // the host this bridge run sends to and controls (guarded by life)
+	ctlPeer     string          // the host ctlConn is connected to (guarded by ctlMu)
+	ctlOK       atomic.Bool     // sender: the receiver answered the last link-control command
+	keyCh       chan volKey     // this bridge run's queue of taken volume keys (guarded by life)
+	runPeer     string          // the host this bridge run sends to and controls (guarded by life)
+	runContext  context.Context // this bridge run's lifetime (guarded by life)
 	holdMu      sync.Mutex
 	holdStop    chan struct{} // closes to release the local output mute hold (guarded by holdMu)
 	holdDone    chan struct{}
@@ -909,14 +910,6 @@ func (a *App) startLocked() string {
 			listening[path.role] = path.host()
 		}
 	}
-	var control net.Listener
-	if receiveOnlyMacHost(cfg) {
-		control, err = policy.listen(ctx, linkCtlPort)
-		if err != nil {
-			return abort(fmt.Sprintf("Could not listen for link control: %v", err))
-		}
-	}
-
 	a.mu.Lock()
 	a.cancel = cancel
 	a.active = true
@@ -938,11 +931,11 @@ func (a *App) startLocked() string {
 		a.wg.Add(1)
 		go a.supervise(ctx, path, cfg)
 	}
-	if control != nil {
+	if receiveOnlyMacHost(cfg) {
 		a.wg.Add(1)
-		go a.serveLinkControl(ctx, control, policy)
+		go a.runLinkControl(ctx, policy)
 	}
-	a.keyCh, a.runPeer = nil, ""
+	a.keyCh, a.runPeer, a.runContext = nil, "", ctx
 	if remoteLinkVolume(cfg) {
 		a.keyCh, a.runPeer = make(chan volKey, 16), cfg.PeerIP
 		a.wg.Add(2)
@@ -970,12 +963,12 @@ func (a *App) stopLocked() string {
 	a.active = false
 	a.note = "stopped"
 	a.mu.Unlock()
-	a.reconcileTakeoverLocked() // give the keys and speakers back before anything else
 	if c != nil {
 		c()
 	}
+	a.reconcileTakeoverLocked() // give the keys and speakers back before waiting
 	a.wg.Wait()
-	a.keyCh, a.runPeer = nil, ""
+	a.keyCh, a.runPeer, a.runContext = nil, "", nil
 	a.closeLinkControl()
 	a.mu.Lock()
 	a.listening, a.streaming, a.runNetwork = [4]bool{}, [4]bool{}, linkPolicy{}
@@ -1406,26 +1399,25 @@ func (a *App) SetVolume(pct int) string {
 	}
 	pct = min(100, max(0, pct))
 	cmd := "set " + strconv.Itoa(pct)
-	// One lifecycle operation from choosing the mode to applying it, so a change of
-	// direction, role or peer cannot leave the volume applied the old way: the
-	// mode is read only after any transition in progress has finished.
+	// Choose the volume owner after any transition. Remote I/O uses that
+	// run's context so Stop or a peer change can interrupt the exchange.
 	a.life.Lock()
-	defer a.life.Unlock()
 	a.mu.Lock()
 	cfg := a.cfg
 	a.mu.Unlock()
-	switch {
-	case remoteLinkVolume(cfg):
-		// Sent to the running bridge's own host, so a request from before a peer
-		// change cannot reach the previous host.
-		if a.runPeer == "" {
+	if remoteLinkVolume(cfg) {
+		ctx, peer := a.runContext, a.runPeer
+		a.life.Unlock()
+		if ctx == nil || peer == "" {
 			return "Start the bridge to change the link volume."
 		}
-		if _, _, err := a.linkCommand(a.runPeer, cmd); err != nil {
+		if _, _, err := a.linkCommand(ctx, peer, cmd); err != nil {
 			return "Could not confirm the link volume change: the " + peerName() + " did not answer."
 		}
 		return fmt.Sprintf("Link volume %d%%", pct)
-	case receiveOnlyMacHost(cfg):
+	}
+	defer a.life.Unlock()
+	if receiveOnlyMacHost(cfg) {
 		a.adjustLink(cmd)
 		a.mu.Lock()
 		a.saveConfig()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -207,5 +208,62 @@ func TestSetVolumeSerializesDirectionChange(t *testing.T) {
 	play := ffmpegPlay(context.Background(), "tcp://0.0.0.0:45001?listen=1", "0", gainArg(app.cfg))
 	if app.cfg.VolumePct != 0 || !slices.Contains(play.Args, "volume=0.000") {
 		t.Fatalf("the Both player would launch with %v (stored %d), want volume=0.000", play.Args, app.cfg.VolumePct)
+	}
+}
+
+func TestBusyControlPortLeavesAudioRunning(t *testing.T) {
+	isolateConfig(t)
+	dir := abDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Both the legacy sweep and the player use test executables. The only real
+	// listener is an ephemeral link-control port.
+	t.Setenv("PATH", dir)
+	marker := filepath.Join(dir, "player-started")
+	t.Setenv("HEARKEN_TEST_MARKER", marker)
+	if err := os.WriteFile(filepath.Join(dir, "pkill"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	player := []byte("#!/bin/sh\nprintf started > \"$HEARKEN_TEST_MARKER\"\nexec /bin/sleep 30\n")
+	if err := os.WriteFile(filepath.Join(dir, "hear-play"), player, 0700); err != nil {
+		t.Fatal(err)
+	}
+	busy, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	old := linkCtlPort
+	linkCtlPort = busy.Addr().(*net.TCPAddr).Port
+	t.Cleanup(func() { linkCtlPort = old })
+	a := &App{cfg: Config{Role: "host", Direction: "clientToHost", NetworkMode: modeLAN}}
+	if result := a.Start(); !strings.HasPrefix(result, "Started") {
+		t.Fatalf("busy control port blocked audio Start: %q", result)
+	}
+	t.Cleanup(func() { a.Stop() })
+	waitFor(t, "audio did not start with a busy control port", func() bool { return exists(marker) })
+	waitFor(t, "busy control port was not reported", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return strings.Contains(a.networkIssues["control"], "Link volume unavailable")
+	})
+	busy.Close()
+	tx := &App{}
+	defer tx.closeLinkControl()
+	deadline := time.Now().Add(7 * time.Second)
+	for {
+		if _, _, err := tx.linkCommand(context.Background(), loopIP, "get"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("control never acquired the released port")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.active || a.networkIssues["control"] != "" {
+		t.Fatal("control retry did not clear its status with audio still active")
 	}
 }
