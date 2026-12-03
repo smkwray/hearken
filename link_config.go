@@ -161,28 +161,56 @@ func readConfig(path string) (Config, string, error) {
 		return c, "", err
 	}
 	d := &struct {
-		diskConfig
-		Mode json.RawMessage `json:"networkMode"`
-	}{diskConfig: diskConfig{Config: c}}
+		Config
+		Mode       json.RawMessage `json:"networkMode"`
+		Encryption json.RawMessage `json:"encrypt"`
+		HostCode   json.RawMessage `json:"hostCode"`
+		PeerCode   json.RawMessage `json:"peerCode"`
+	}{Config: c}
 	if err := json.Unmarshal(b, &d); err != nil {
 		return c, "", err
 	}
 	if d == nil {
 		return c, "", errors.New("expected a configuration object")
 	}
-	if d.Mode != nil {
+	legacy := d.Mode == nil && d.Encryption == nil && d.HostCode == nil && d.PeerCode == nil
+	if !legacy {
+		if d.Mode == nil {
+			return c, "", errors.New("missing network mode")
+		}
 		if err := json.Unmarshal(d.Mode, &d.NetworkMode); err != nil {
 			return c, "", err
 		}
 		if effectiveMode(d.Config) == modeRequired && d.NetworkMode != modeRequired {
 			return c, "", errors.New("invalid network mode")
 		}
+		var encrypt *bool
+		if d.Encryption != nil {
+			if err := json.Unmarshal(d.Encryption, &encrypt); err != nil {
+				return c, "", err
+			}
+		}
+		if d.NetworkMode == modeLAN && encrypt == nil {
+			return c, "", errors.New("Local network requires an encryption setting")
+		}
+		if encrypt != nil {
+			d.Encrypt = *encrypt
+		}
+		if d.HostCode != nil {
+			if err := json.Unmarshal(d.HostCode, &d.hostCode); err != nil {
+				return c, "", err
+			}
+		}
+		if d.PeerCode != nil {
+			if err := json.Unmarshal(d.PeerCode, &d.peerCode); err != nil {
+				return c, "", err
+			}
+		}
 	}
 	c = d.Config
-	c.hostCode, c.peerCode = d.HostCode, d.PeerCode
 	c.PlayoutMs = macPlayoutMs(c.PlayoutMs)
 	var note string
-	if d.Mode == nil {
+	if legacy {
 		// Only a successfully decoded config predating Network mode can
 		// migrate to legacy plaintext LAN without a fresh user choice.
 		c.NetworkMode, c.Encrypt = modeLAN, false

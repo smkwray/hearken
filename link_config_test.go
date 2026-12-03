@@ -170,8 +170,19 @@ func TestLegacyPlaybackBindMigration(t *testing.T) {
 }
 
 func TestUnreadableConfigRequiresExplicitNetworkChoice(t *testing.T) {
-	for _, invalid := range []string{`{"networkMode":`, `{"networkMode":""}`, `{"networkMode":"other"}`, `null`} {
-		t.Run(invalid, func(t *testing.T) {
+	code := formatPairing([32]byte{0, 1, 2, 3, 19, 255})
+	for _, tc := range []struct{ name, invalid string }{
+		{"malformed JSON", `{"networkMode":`},
+		{"empty mode", `{"networkMode":""}`},
+		{"unknown mode", `{"networkMode":"other"}`},
+		{"null config", `null`},
+		{"encrypted config missing mode", `{"role":"client","encrypt":true,"peerCode":"` + code + `"}`},
+		{"local mode missing encrypt", `{"role":"client","networkMode":"local","peerCode":"` + code + `"}`},
+		{"local mode with null encrypt", `{"role":"client","networkMode":"local","encrypt":null,"peerCode":"` + code + `"}`},
+		{"pairing code without mode", `{"role":"client","peerCode":"` + code + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := tc.invalid
 			isolateConfig(t)
 			path := configPath()
 			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -182,13 +193,13 @@ func TestUnreadableConfigRequiresExplicitNetworkChoice(t *testing.T) {
 			}
 			a := NewApp()
 			status := a.GetStatus()
+			if got := a.Start(); got == "" || got != status.NetworkIssue || status.NetworkMode != modeRequired || a.active {
+				t.Errorf("Start returned %q in mode %q with status %q", got, status.NetworkMode, status.NetworkIssue)
+			}
 			for _, got := range []string{a.SetAutoStart(false), a.SetVolumeKeys(false), a.SetPeerIP("192.0.2.1"), a.SetVolume(20)} {
 				if got == "" || got != status.NetworkIssue {
 					t.Errorf("unrelated setter did not refuse the write: %q", got)
 				}
-			}
-			if got := a.Start(); got == "" || got != status.NetworkIssue || status.NetworkMode != modeRequired || a.active {
-				t.Errorf("Start returned %q in mode %q with status %q", got, status.NetworkMode, status.NetworkIssue)
 			}
 			if data, err := os.ReadFile(path); err != nil || string(data) != invalid {
 				t.Errorf("an unrelated setter changed the unreadable config: %s, %v", data, err)
