@@ -208,6 +208,10 @@ while playout.rendered.load() == 0 {
 guard listen(listener, 1) == 0 else { finish("listen: \(String(cString: strerror(errno)))") }
 let peer = accept(listener, nil, nil)
 guard peer >= 0 else { finish("accept: \(String(cString: strerror(errno)))") }
+var noDelay: Int32 = 1
+guard setsockopt(peer, Int32(IPPROTO_TCP), TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+    finish("TCP_NODELAY: \(String(cString: strerror(errno)))")
+}
 close(listener)
 var timeout = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32(timeoutMs % 1000 * 1000))
 guard setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0

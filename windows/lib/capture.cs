@@ -14,9 +14,14 @@ namespace AudioBridge {
   // the default device, or add latency to local playback. Anything that ever went
   // wrong here could only affect the copy sent to the Mac -- never what you hear.
   //
-  // Usage: capture.exe <host> <port>
+  // Usage: capture.exe <host> <port> [relay send buffer bytes]
   class Capture {
     static void Main(string[] args) {
+      if (args.Length == 2 && args[0] == "--self-test" && args[1] == "relay-capture") {
+        Console.WriteLine("relay-capture-v1");
+        return;
+      }
+      bool relay = args.Length > 2;
       string host = args.Length > 0 ? args[0] : "127.0.0.1";
       int port = args.Length > 1 ? int.Parse(args[1]) : 45001;
       MediaFoundationApi.Startup();
@@ -26,6 +31,11 @@ namespace AudioBridge {
         try {
           using (var client = new TcpClient()) {
             client.Connect(host, port);
+            if (relay) {
+              if (host != "127.0.0.1") throw new ArgumentException("relay address must be loopback");
+              client.SendBufferSize = int.Parse(args[2]);
+              client.ReceiveTimeout = 5000;
+            }
             client.NoDelay = true;
             // Bound writes to a dead / half-open peer (Windows sleep/wake) so this
             // loop reconnects instead of blocking. Disposing the stale TcpClient on
@@ -36,7 +46,7 @@ namespace AudioBridge {
             client.SendTimeout = 5000;
             EnableKeepAlive(client.Client, 10000, 1000);
             Console.Error.WriteLine("connected");
-            RunCapture(client.GetStream(), outFmt);
+            RunCapture(client.GetStream(), outFmt, relay);
           }
         } catch (Exception e) {
           Console.Error.WriteLine("link down (" + e.Message + "); retrying...");
@@ -84,7 +94,7 @@ namespace AudioBridge {
       }
     }
 
-    static void RunCapture(Stream outStream, WaveFormat outFmt) {
+    static void RunCapture(Stream outStream, WaveFormat outFmt, bool relay) {
       var cap = new WasapiLoopbackCapture();
       var srcFmt = cap.WaveFormat;
       Console.Error.WriteLine("capturing " + srcFmt.SampleRate + "Hz/" + srcFmt.Channels + "ch " + srcFmt.Encoding);
@@ -113,6 +123,7 @@ namespace AudioBridge {
         int interval = 20;
         int chunk = bps * interval / 1000; chunk -= chunk % (outFmt.Channels * 2);
         byte[] tmp = new byte[chunk];
+        byte[] relayBlock = relay ? new byte[chunk + 2] : null;
         // Silence suppression (squelch): don't ship a constant 1.5 Mbps of digital
         // silence. Stop transmitting once the audio has been silent for `hold`;
         // resume instantly on the first real sample. While suppressed, trickle one
@@ -139,7 +150,16 @@ namespace AudioBridge {
               bool inHold = (nowMs - lastSoundMs) < holdMs;
               bool keepalive = (nowMs - lastSentMs) >= keepaliveMs;
               if (!silent || inHold || keepalive) {
-                outStream.Write(tmp, 0, n);
+                if (relay) {
+                  relayBlock[0] = (byte)(n >> 8);
+                  relayBlock[1] = (byte)n;
+                  Buffer.BlockCopy(tmp, 0, relayBlock, 2, n);
+                  outStream.Write(relayBlock, 0, n + 2);
+                  if (outStream.Read(relayBlock, 0, 1) != 1 || relayBlock[0] != 1)
+                    throw new IOException("relay closed before writing audio");
+                } else {
+                  outStream.Write(tmp, 0, n);
+                }
                 lastSentMs = nowMs;
               }
             }

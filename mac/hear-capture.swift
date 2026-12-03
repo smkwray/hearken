@@ -2,7 +2,7 @@
 // Replaces the glitchy `ffmpeg -f avfoundation` capture. Captures the given
 // audio device (by UID) via an input AudioQueue and streams raw s16le 48k
 // stereo to a single connected TCP client. Re-accepts on disconnect.
-//   usage: hear-capture <port> <deviceUID>
+//   usage: hear-capture <port> <deviceUID> <local IPv4>
 //          hear-capture --self-test
 import Foundation
 import AudioToolbox
@@ -187,6 +187,24 @@ func writeAll(_ fd: Int32, _ p: UnsafeRawPointer, _ len: Int) -> Bool {
         let n = write(fd, p + off, len - off)
         if n <= 0 { return false }
         off += n
+    }
+    return true
+}
+
+// The Go relay acks each block after the public write. Wait off the callback
+// thread, so the loopback kernel cannot stretch network backpressure into a queue.
+func writeRelayBlocks(_ fd: Int32, _ staging: UnsafeMutableRawPointer, _ len: Int) -> Bool {
+    // PCM starts two bytes into staging. Later headers overwrite only PCM
+    // already acknowledged, so the next block takes a single socket write.
+    var off = 0
+    while off < len {
+        let count = min(len - off, 4096)
+        let block = staging + off
+        block.storeBytes(of: UInt16(count).bigEndian, as: UInt16.self)
+        var ack: UInt8 = 0
+        guard writeAll(fd, block, count + 2),
+              recv(fd, &ack, 1, 0) == 1 && ack == 1 else { return false }
+        off += count
     }
     return true
 }
@@ -441,7 +459,7 @@ func startSender(_ fd: Int32) {
         // One drain buffer per sender thread, allocated here — on the sender thread, never on the
         // callback — and big enough for the whole ring, so a drain is one memcpy that empties the
         // queue under the lock exactly as `removeAll` emptied the Data queue.
-        let staging = UnsafeMutableRawPointer.allocate(byteCount: sendPendingMax, alignment: 16)
+        let staging = UnsafeMutableRawPointer.allocate(byteCount: sendPendingMax + 2, alignment: 16)
         defer { staging.deallocate() }
         while true {
             sendCond.lock()
@@ -453,7 +471,7 @@ func startSender(_ fd: Int32) {
             // the accept loop had cleared senderDead for a NEW connection, and drain that
             // connection's audio into the old, closed fd.
             if senderDead || senderGeneration != generation { sendCond.unlock(); return }
-            let chunkBytes = sendRing.drain(into: staging)
+            let chunkBytes = sendRing.drain(into: staging + 2)
             pendingSince = 0
             // Hand-off and in-flight publication are one critical section: this audio must
             // never be absent from both counters, or a stall looks like an idle link.
@@ -461,7 +479,7 @@ func startSender(_ fd: Int32) {
             inflightBytes = chunkBytes
             inflightSince = writeStart
             sendCond.unlock()
-            let ok = writeAll(fd, staging, chunkBytes)
+            let ok = writeRelayBlocks(fd, staging, chunkBytes)
             let writeMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000
             sendCond.lock()
             inflightBytes = 0
@@ -1016,8 +1034,17 @@ func runSelfTest(only: String?) {
 struct HearCapture {
     static func main() {
         if args.contains("--self-test") {
+            if args.contains("--case=relay-capture") {
+                print("relay-capture-v1")
+                return
+            }
             runSelfTest(only: args.first { $0.hasPrefix("--case=") }.map { String($0.dropFirst(7)) })
             exit(0)
+        }
+
+        guard args.count == 4, UInt16(args[1]) == PORT, PORT > 0, args[3] == "127.0.0.1" else {
+            FileHandle.standardError.write(Data("usage: hear-capture <port> <deviceUID> 127.0.0.1\n".utf8))
+            exit(1)
         }
 
         signal(SIGPIPE, SIG_IGN)   // writing to a closed client must not kill us
@@ -1033,9 +1060,10 @@ struct HearCapture {
         var yes: Int32 = 1
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = PORT.bigEndian
-        addr.sin_addr.s_addr = INADDR_ANY
+        guard inet_pton(AF_INET, args[3], &addr.sin_addr) == 1 else { exit(1) }
         let bindRC = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(srv, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
@@ -1077,6 +1105,7 @@ struct HearCapture {
             setsockopt(fd, Int32(IPPROTO_TCP), TCP_KEEPCNT, &kaCnt, socklen_t(MemoryLayout<Int32>.size))
             var sndTimeout = timeval(tv_sec: 5, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
             clientFD = fd
             sendCond.lock()
             sendRing.reset()

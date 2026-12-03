@@ -1,0 +1,218 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestTailscaleBinding(t *testing.T) {
+	old := deviceTailscaleIP
+	t.Cleanup(func() { deviceTailscaleIP = old })
+	cfg := Config{NetworkMode: modeTailscale, Role: "host"}
+	for _, missing := range []string{"", "192.0.2.1"} {
+		deviceTailscaleIP = func() string { return missing }
+		a := &App{cfg: cfg}
+		result := a.Start()
+		if a.active || result != a.networkIssues["start"] || !strings.Contains(result, "Tailscale IPv4 unavailable") {
+			t.Fatalf("Start should refuse and expose the fault, got active=%t status=%q", a.active, result)
+		}
+	}
+	deviceTailscaleIP = old
+	ip := deviceTailscaleIP()
+	if ip == "" {
+		t.Skip("actual listener and dial address require an assigned Tailscale IPv4")
+	}
+	p, err := planLink(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, port := range []int{hearPort, talkPort, linkCtlPort} {
+		// Use an ephemeral port so the test never touches a live bridge.
+		ln, err := p.listen(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		local := ln.Addr().(*net.TCPAddr)
+		if local.IP.String() != ip {
+			t.Fatalf("listener for %d bound to another interface", port)
+		}
+		client, err := p.dial(ctx, local.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+		if client.LocalAddr().(*net.TCPAddr).IP.String() != ip {
+			t.Fatalf("client to %d sourced from another interface", port)
+		}
+		if loop, err := net.Dial("tcp4", address(loopIP, local.Port)); err == nil {
+			loop.Close()
+			t.Fatalf("Tailscale listener for %d also accepted loopback traffic", port)
+		}
+	}
+	cfg.Role, cfg.PeerIP = "client", "192.0.2.1"
+	if _, err := planLink(cfg); err == nil || !strings.Contains(err.Error(), "host's Tailscale IPv4") {
+		t.Fatalf("accepted a non-Tailscale peer address: %v", err)
+	}
+	t.Log("all three listener roles used the assigned Tailscale IPv4 and rejected loopback; client source matched")
+}
+
+func TestNetworkConfigMigration(t *testing.T) {
+	old := deviceTailscaleIP
+	t.Cleanup(func() { deviceTailscaleIP = old })
+	isolateConfig(t)
+	deviceTailscaleIP = func() string { return "" }
+	newHost := NewApp()
+	if newHost.cfg.NetworkMode != modeLAN || !newHost.cfg.Encrypt || newHost.configIssue != "" {
+		t.Fatal("new install without Tailscale should default to encrypted Local network")
+	}
+	if isHost(newHost.cfg) {
+		if _, err := parsePairing(newHost.PairingCode()); err != nil {
+			t.Fatal("new host did not generate a pairing code")
+		}
+	}
+	if err := os.Remove(configPath()); err != nil {
+		t.Fatal(err)
+	}
+	deviceTailscaleIP = func() string { return "100.64.0.1" }
+	if c := NewApp().cfg; c.NetworkMode != modeTailscale || c.encrypted() {
+		t.Fatal("new install with Tailscale should select Tailscale without app encryption")
+	}
+	for _, tc := range []struct{ peer, mode string }{
+		{"100.64.0.1", modeTailscale},
+		{"100.127.255.254", modeTailscale},
+		{"100.128.0.1", modeLAN},
+		{"192.0.2.1", modeLAN},
+		{"", modeLAN},
+	} {
+		if err := os.Remove(configPath()); err != nil {
+			t.Fatal(err)
+		}
+		legacy, _ := json.Marshal(map[string]any{"peerIP": tc.peer, "volumePct": 29, "role": "host", "sndBufKB": 32})
+		if err := os.WriteFile(configPath(), legacy, 0644); err != nil {
+			t.Fatal(err)
+		}
+		a := NewApp()
+		c := a.cfg
+		if c.NetworkMode != tc.mode || c.Encrypt || c.PeerIP != tc.peer ||
+			c.VolumePct != 29 || c.SndBufKB != 32 || a.migrationNote == "" || a.configIssue != "" {
+			t.Fatalf("legacy peer %s did not migrate to %s with existing values", tc.peer, tc.mode)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(configPath())
+			if err != nil || info.Mode().Perm() != 0600 {
+				t.Fatal("old config did not become user-only")
+			}
+		}
+		if a := NewApp(); a.migrationNote != "" {
+			t.Fatal("migration note repeated after reopening the persisted configuration")
+		}
+	}
+}
+
+func TestPairingCode(t *testing.T) {
+	key := [32]byte{0, 1, 2, 3, 19, 255}
+	code := formatPairing(key)
+	raw := strings.ReplaceAll(code, "-", "")
+	if len(raw) != 56 {
+		t.Fatal("expected 52 data symbols and a four-symbol checksum")
+	}
+	typed := "\n" + strings.ReplaceAll(strings.ToLower(code), "-", " ") + "\n"
+	decoded, err := parsePairing(typed)
+	if decoded != key || err != nil {
+		t.Fatalf("normalized code failed to decode: %v", err)
+	}
+	for i, c := range raw {
+		typo := byte('0')
+		if c == '0' {
+			typo = '1'
+		}
+		if _, err := parsePairing(raw[:i] + string(typo) + raw[i+1:]); err == nil {
+			t.Fatalf("one-character typo at %d accepted", i)
+		}
+	}
+	for _, wrong := range []string{raw[:55], raw + "1", "U" + raw[1:]} {
+		if _, err := parsePairing(wrong); err == nil {
+			t.Fatal("malformed code accepted")
+		}
+	}
+
+	isolateConfig(t)
+	a := NewApp()
+	a.cfg.Role = "host"
+	if result := a.SetNetwork(modeLAN, true); result != "saved" {
+		t.Fatal(result)
+	}
+	first := a.PairingCode()
+	if _, err := parsePairing(first); err != nil {
+		t.Fatal("enabling encryption on the host did not create a valid code")
+	}
+	if r := a.NewPairingCode(); r != "saved" {
+		t.Fatal(r)
+	}
+	if second := NewApp().PairingCode(); second == first || second == "" {
+		t.Fatal("replacement host code did not persist")
+	}
+	if r := a.SetRole("client"); r != "saved" {
+		t.Fatal(r)
+	}
+	if _, err := planLink(a.cfg); err == nil {
+		t.Fatal("generated host code leaked into client role")
+	}
+	if r := a.SetPairingCode(typed); r != "saved" {
+		t.Fatal(r)
+	}
+	client := NewApp()
+	p, err := planLink(client.cfg)
+	if err != nil || p.key != key || !p.encrypted {
+		t.Fatalf("saved pairing code does not configure the production session: %v", err)
+	}
+	if r := client.SetPairingCode("incorrect"); r == "saved" {
+		t.Fatal("invalid code was saved")
+	}
+	if p, _ := planLink(NewApp().cfg); p.key != key {
+		t.Fatal("rejecting a typo changed the saved key")
+	}
+}
+
+func TestNetworkSettingsRPC(t *testing.T) {
+	isolateConfig(t)
+	a := NewApp()
+	a.cfg.Role = "host"
+	if status := a.SetNetwork(modeLAN, true); status != "saved" {
+		t.Fatal(status)
+	}
+
+	l := testListen(t, false)
+	go a.serveControl(l)
+	window := NewWindowApp("http://" + l.Addr().String())
+	request := []byte(`{"M":"SetNetwork","A":["local",false]}`)
+	resp, err := http.Post(window.daemon+"/rpc", "application/json", bytes.NewReader(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !a.GetConfig().encrypted() {
+		t.Fatal("unprivileged local RPC could turn link encryption off")
+	}
+	code := window.PairingCode()
+	if _, err := parsePairing(code); err != nil {
+		t.Fatal("window could not read its user's host code")
+	}
+	if encoded := string(window.rpc("GetConfig")); strings.Contains(encoded, code) || strings.Contains(encoded, a.cfg.localToken) {
+		t.Fatal("public local status leaked a secret")
+	}
+	if r := window.SetNetwork(modeLAN, false); r != "saved" || a.GetConfig().encrypted() {
+		t.Fatal("authorized Settings window could not save network mode")
+	}
+}

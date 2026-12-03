@@ -13,7 +13,6 @@ import (
 func TestReceiveOnlyHostUsesDefaultOutputHelper(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
-	t.Setenv("HEARKEN_PLAY_BIND_IP", "192.0.2.1")
 	app := NewApp()
 	cfgFile := configPath()
 	if err := os.MkdirAll(filepath.Dir(cfgFile), 0700); err != nil {
@@ -56,7 +55,7 @@ func TestReceiveOnlyHostUsesDefaultOutputHelper(t *testing.T) {
 			t.Fatalf("%s: roles=%v deps=%v", dir, roles, checkDeps(cfg))
 		}
 		cmd, retry := app.buildCmd(context.Background(), roles[0], cfg)
-		want := []string{player, "192.0.2.1", "45001", "8000", "1.000"}
+		want := []string{player, loopIP, "45101", "8000", "1.000"}
 		if !retry || cmd == nil || !slices.Equal(cmd.Args, want) {
 			t.Fatalf("%s: command=%v retry=%t", dir, cmd, retry)
 		}

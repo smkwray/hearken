@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -48,6 +49,15 @@ func (a *App) serveControl(ln net.Listener) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		if privateNetworkRPC(req.M) {
+			a.mu.Lock()
+			token := a.cfg.localToken
+			a.mu.Unlock()
+			if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+				http.Error(w, "network settings authorization required", http.StatusForbidden)
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"r": a.dispatch(req.M, req.A)})
 	})
@@ -79,6 +89,12 @@ func (a *App) dispatch(m string, args []json.RawMessage) any {
 		return a.GetStatus()
 	case "GetConfig":
 		return a.GetConfig()
+	case "SetNetwork":
+		return a.SetNetwork(s(0), b(1))
+	case "SetPairingCode":
+		return a.SetPairingCode(s(0))
+	case "NewPairingCode":
+		return a.NewPairingCode()
 	case "SetPeerIP":
 		return a.SetPeerIP(s(0))
 	case "SetRole":
@@ -182,4 +198,12 @@ func runTray(app *App) {
 		}()
 	}
 	systray.Run(onReady, func() { os.Exit(0) })
+}
+
+func privateNetworkRPC(method string) bool {
+	switch method {
+	case "SetNetwork", "SetPairingCode", "NewPairingCode":
+		return true
+	}
+	return false
 }

@@ -81,7 +81,6 @@ func startReceiver(t *testing.T, pct int) (*App, *lineSink, context.CancelFunc) 
 		t.Fatal(err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
 	old := linkCtlPort
 	linkCtlPort = port
 	t.Cleanup(func() { linkCtlPort = old })
@@ -92,7 +91,7 @@ func startReceiver(t *testing.T, pct int) (*App, *lineSink, context.CancelFunc) 
 	rx.setLinkIn(sink)
 	ctx, cancel := context.WithCancel(context.Background())
 	rx.wg.Add(1)
-	go rx.serveLinkControl(ctx, fmt.Sprintf("127.0.0.1:%d", port))
+	go rx.serveLinkControl(ctx, ln, linkPolicy{})
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
@@ -589,12 +588,11 @@ func receiverAt(t *testing.T, pct int) (*App, string) {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
-	ln.Close()
 	rx := NewApp()
 	rx.cfg.VolumePct = pct
 	ctx, cancel := context.WithCancel(context.Background())
 	rx.wg.Add(1)
-	go rx.serveLinkControl(ctx, addr)
+	go rx.serveLinkControl(ctx, ln, linkPolicy{})
 	waitFor(t, "receiver never listened", func() bool {
 		c, err := net.Dial("tcp4", addr)
 		if err == nil {

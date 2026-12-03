@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -178,67 +177,73 @@ func (a *App) flushConfigSave() {
 	}
 }
 
-// linkCtlAddr is where the receiver serves link control: the same IPv4 address
-// its player binds.
-func linkCtlAddr() string {
-	ip := os.Getenv("HEARKEN_PLAY_BIND_IP")
-	if ip == "" {
-		ip = "0.0.0.0"
-	}
-	return net.JoinHostPort(ip, strconv.Itoa(linkCtlPort))
-}
-
-// serveLinkControl answers link-control commands until ctx ends, retrying the
-// bind while the port is taken. Connection handlers belong to the same bridge
-// run, so stopping the bridge waits for them.
-func (a *App) serveLinkControl(ctx context.Context, addr string) {
+// Each link-control connection uses the same network mode as the audio
+// listeners in this run.
+func (a *App) serveLinkControl(ctx context.Context, ln net.Listener, p linkPolicy) {
 	defer a.wg.Done()
-	for ctx.Err() == nil {
-		ln, err := net.Listen("tcp4", addr) // IPv4 only, like the player's socket
-		if err != nil {
-			logf("event=link_control_unavailable addr=%s error=%v", addr, err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-				continue
-			}
-		}
-		logf("event=link_control_listening addr=%s", addr)
-		stop := context.AfterFunc(ctx, func() { ln.Close() })
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				break
-			}
-			a.wg.Add(1)
-			go a.linkControlConn(ctx, c)
-		}
-		stop()
-		ln.Close()
-	}
-}
-
-func (a *App) linkControlConn(ctx context.Context, c net.Conn) {
-	defer a.wg.Done()
-	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer ln.Close()
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
+	logf("event=link_control_listening addr=%s encrypted=%t", ln.Addr(), p.encrypted)
+	slots := make(chan struct{}, 16)
+	for ctx.Err() == nil {
+		c, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() == nil {
+				a.setNetworkIssue("control", "Could not accept link control: "+err.Error())
+			}
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			a.wg.Add(1)
+			go func() {
+				defer a.wg.Done()
+				defer func() { <-slots }()
+				a.linkControlConn(ctx, c, p)
+			}()
+		default:
+			c.Close()
+		}
+	}
+}
+
+func (a *App) linkControlConn(ctx context.Context, raw net.Conn, p linkPolicy) {
+	defer raw.Close()
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
+	c, err := p.protect(raw, false, "control")
+	if err != nil {
+		a.controlFailure(ctx, err)
+		return
+	}
+
 	r := bufio.NewReader(io.LimitReader(c, 1<<20))
 	for {
 		c.SetReadDeadline(time.Now().Add(30 * time.Second)) // the sender polls every few seconds
 		line, err := r.ReadString('\n')
 		if err != nil || ctx.Err() != nil { // a stopped bridge applies nothing still buffered
+			if p.encrypted && err != nil && !isTimeout(err) {
+				a.controlFailure(ctx, err)
+			}
 			return
 		}
 		reply := "err\n"
 		if pct, muted, ok := a.adjustLink(strings.TrimSpace(line)); ok {
+			a.setNetworkIssue("control", "")
 			reply = volLine(pct, muted)
 		}
 		c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		if _, err := io.WriteString(c, reply); err != nil {
 			return
 		}
+	}
+}
+
+func (a *App) controlFailure(ctx context.Context, err error) {
+	if ctx.Err() == nil && mismatch(err) {
+		a.setNetworkIssue("control", linkMismatch)
+		logf("event=link_control_rejected reason=%q", err.Error())
 	}
 }
 
@@ -251,12 +256,26 @@ func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err err
 		a.ctlConn.Close()
 		a.ctlConn = nil
 	}
+	a.mu.Lock()
+	p := a.runNetwork
+	a.mu.Unlock()
 	if a.ctlConn == nil {
-		c, err := net.DialTimeout("tcp4", linkCtlTarget(peer), 1500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		c, err := p.dial(ctx, linkCtlTarget(peer))
+		cancel()
 		if err != nil {
 			return 0, false, false, err
 		}
-		a.ctlConn, a.ctlReader, a.ctlPeer = c, bufio.NewReader(c), peer
+		secured, err := p.protect(c, true, "control")
+		if err != nil {
+			c.Close()
+			a.controlFailure(context.Background(), err)
+			if isTimeout(err) {
+				err = fmt.Errorf("%w: %w", errLinkMode, err)
+			}
+			return 0, false, false, err
+		}
+		a.ctlConn, a.ctlReader, a.ctlPeer = secured, bufio.NewReader(secured), peer
 	}
 	a.ctlConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 	var line string
@@ -268,6 +287,11 @@ func (a *App) linkExchange(peer, cmd string) (pct int, muted, sent bool, err err
 	if err != nil {
 		a.ctlConn.Close()
 		a.ctlConn = nil
+		if p.encrypted && !isTimeout(err) {
+			a.controlFailure(context.Background(), err)
+		}
+	} else {
+		a.setNetworkIssue("control", "")
 	}
 	return pct, muted, true, err
 }
@@ -282,13 +306,15 @@ func (a *App) linkCommand(peer, cmd string) (pct int, muted bool, err error) {
 	a.ctlMu.Lock()
 	defer a.ctlMu.Unlock()
 	pct, muted, sent, err := a.linkExchange(peer, cmd)
-	if err != nil && (!sent || cmd == "get") {
+	if err != nil && !linkProtocolError(err) && (!sent || cmd == "get") {
 		pct, muted, _, err = a.linkExchange(peer, cmd)
 	}
 	view, viewErr := err == nil, err
 	if err != nil && cmd != "get" {
-		if p, m, _, gerr := a.linkExchange(peer, "get"); gerr == nil {
-			pct, muted, view, viewErr = p, m, true, nil
+		if sent {
+			if p, m, _, gerr := a.linkExchange(peer, "get"); gerr == nil {
+				pct, muted, view, viewErr = p, m, true, nil
+			}
 		}
 		err = fmt.Errorf("%q not confirmed: %w", cmd, err)
 	}
