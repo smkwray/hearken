@@ -67,13 +67,12 @@ func localIPv4Assigned(ip string) bool {
 }
 
 func effectiveMode(c Config) string {
-	if c.NetworkMode != "" {
+	switch c.NetworkMode {
+	case modeLAN, modeTailscale:
 		return c.NetworkMode
+	default:
+		return modeRequired
 	}
-	if tailscaleAddress(c.PeerIP) {
-		return modeTailscale
-	}
-	return modeLAN
 }
 
 func (c Config) encrypted() bool { return effectiveMode(c) == modeLAN && c.Encrypt }
@@ -148,6 +147,10 @@ func readConfig(path string) (Config, string, error) {
 	c := defaultConfig()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		// A dangling link is an existing unreadable config, not a new install.
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return c, "", err
+		}
 		c.NetworkMode, c.Encrypt = modeLAN, true
 		if ip := deviceTailscaleIP(); tailscaleAddress(ip) {
 			c.NetworkMode = modeTailscale
@@ -157,19 +160,35 @@ func readConfig(path string) (Config, string, error) {
 	if err != nil {
 		return c, "", err
 	}
-	d := diskConfig{Config: c}
+	d := &struct {
+		diskConfig
+		Mode json.RawMessage `json:"networkMode"`
+	}{diskConfig: diskConfig{Config: c}}
 	if err := json.Unmarshal(b, &d); err != nil {
 		return c, "", err
+	}
+	if d == nil {
+		return c, "", errors.New("expected a configuration object")
+	}
+	if d.Mode != nil {
+		if err := json.Unmarshal(d.Mode, &d.NetworkMode); err != nil {
+			return c, "", err
+		}
+		if effectiveMode(d.Config) == modeRequired && d.NetworkMode != modeRequired {
+			return c, "", errors.New("invalid network mode")
+		}
 	}
 	c = d.Config
 	c.hostCode, c.peerCode = d.HostCode, d.PeerCode
 	c.PlayoutMs = macPlayoutMs(c.PlayoutMs)
 	var note string
-	switch c.NetworkMode {
-	case "":
-		c.NetworkMode, c.Encrypt = effectiveMode(c), false
+	if d.Mode == nil {
+		// Only a successfully decoded config predating Network mode can
+		// migrate to legacy plaintext LAN without a fresh user choice.
+		c.NetworkMode, c.Encrypt = modeLAN, false
 		note = "Network set to Local network. Encryption is off for the existing configuration."
-		if c.NetworkMode == modeTailscale {
+		if tailscaleAddress(c.PeerIP) {
+			c.NetworkMode = modeTailscale
 			note = "Network set to Tailscale for the existing peer address."
 		}
 		if bind := os.Getenv("HEARKEN_PLAY_BIND_IP"); bind != "" && bind != "0.0.0.0" {
@@ -180,9 +199,6 @@ func readConfig(path string) (Config, string, error) {
 				c.NetworkMode, note = modeRequired, ""
 			}
 		}
-	case modeLAN, modeTailscale, modeRequired:
-	default:
-		return c, "", errors.New("invalid network mode")
 	}
 	return c, note, nil
 }
@@ -203,67 +219,120 @@ func writeConfig(path string, c Config) error {
 }
 
 func writePrivateJSON(path string, value any) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".config-*")
+	staged, err := stagePrivateJSON(filepath.Dir(path), value)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
+	defer os.Remove(staged)
+	return os.Rename(staged, path)
+}
+
+func stagePrivateJSON(dir string, value any) (path string, err error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, ".config-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		f.Close()
+		if err != nil {
+			os.Remove(f.Name())
+		}
+	}()
 	if err := restrictConfigFile(f); err != nil {
-		return err
+		return "", err
 	}
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(value); err != nil {
-		return err
+		return "", err
 	}
 	if err := f.Sync(); err != nil {
-		return err
+		return "", err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return f.Name(), f.Close()
 }
 
 func (a *App) loadConfig() Config {
 	c, note, err := readConfig(configPath())
-	if err == nil {
-		err = prepareConfig(&c)
-		if err == nil {
-			err = writeConfig(configPath(), c)
-		}
+	if err != nil {
+		a.configUnreadable = true
+		a.configIssue = "Could not load the configuration. Choose Tailscale or Local network to save a new configuration. The original will be kept. " + err.Error()
+		c.NetworkMode = modeRequired
+		return c
+	}
+	if err = prepareConfig(&c); err == nil {
+		err = writeConfig(configPath(), c)
 	}
 	if err != nil {
-		a.configIssue = "Could not load or secure the configuration: " + err.Error()
+		a.configIssue = "Could not secure the configuration: " + err.Error()
 	} else {
 		a.migrationNote = note
 	}
 	return c
 }
 
-// saveConfig is called with a.mu held, including from the debounced link save.
-func (a *App) saveConfig() {
-	if err := writeConfig(configPath(), a.cfg); err != nil {
-		a.configIssue = "Could not save the configuration: " + err.Error()
-		logf("event=config_save_failed error=%v", err)
-	} else {
-		a.configIssue = ""
+// saveConfigLocked is shared by the setters and the debounced link volume save.
+func (a *App) saveConfigLocked(cfg Config, networkChoice bool) string {
+	if a.configUnreadable && !networkChoice {
+		return a.configIssue
 	}
+	path := configPath()
+	var err error
+	if a.configUnreadable {
+		err = replaceUnreadableConfig(path, cfg)
+	} else {
+		err = writeConfig(path, cfg)
+	}
+	if err != nil {
+		message := "Could not save the configuration: " + err.Error()
+		if !a.configUnreadable {
+			a.configIssue = message
+		}
+		logf("event=config_save_failed error=%v", err)
+		return message
+	}
+	a.cfg, a.configIssue, a.configUnreadable = cfg, "", false
+	return "saved"
+}
+
+func replaceUnreadableConfig(path string, c Config) error {
+	base := filepath.Dir(path)
+	staged, err := stagePrivateJSON(base, diskConfig{c, c.hostCode, c.peerCode})
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staged)
+	dir, err := os.MkdirTemp(base, "config-unreadable-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dir) // retains a nonempty backup directory
+	backup := filepath.Join(dir, filepath.Base(path))
+	if err := os.Rename(path, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(staged, path); err != nil {
+		if restoreErr := os.Rename(backup, path); restoreErr != nil {
+			return fmt.Errorf("%w (original configuration kept at %s, restore failed: %v)", err, backup, restoreErr)
+		}
+		return err
+	}
+	return nil
 }
 
 func (a *App) SetNetwork(mode string, encrypt bool) string {
 	if a.window {
 		return a.rpcMessage("SetNetwork", mode, encrypt)
 	}
-	if mode != modeLAN && mode != modeTailscale {
+	if effectiveMode(Config{NetworkMode: mode}) == modeRequired {
 		return "Choose Tailscale or Local network."
 	}
-	return a.reconfigure(func(c *Config) { c.NetworkMode, c.Encrypt = mode, encrypt })
+	a.life.Lock()
+	defer a.life.Unlock()
+	return a.reconfigureLocked(func(c *Config) { c.NetworkMode, c.Encrypt = mode, encrypt }, true)
 }
 
 func (a *App) SetPairingCode(code string) string {
@@ -279,7 +348,7 @@ func (a *App) SetPairingCode(code string) string {
 	if isHost(a.GetConfig()) {
 		return "Copy the host's code to the client."
 	}
-	return a.reconfigureLocked(func(c *Config) { c.peerCode = formatPairing(key) })
+	return a.reconfigureLocked(func(c *Config) { c.peerCode = formatPairing(key) }, false)
 }
 
 func (a *App) NewPairingCode() string {
@@ -295,7 +364,7 @@ func (a *App) NewPairingCode() string {
 	if err != nil {
 		return "Could not generate a pairing code."
 	}
-	return a.reconfigureLocked(func(c *Config) { c.hostCode = code })
+	return a.reconfigureLocked(func(c *Config) { c.hostCode = code }, false)
 }
 
 // The Settings window reads the host code from its own user's private file.
@@ -328,8 +397,6 @@ func planLink(c Config) (linkPolicy, error) {
 	case modeLAN:
 	case modeRequired:
 		return p, errors.New(chooseNetwork)
-	default:
-		return p, fmt.Errorf("Invalid network mode %q.", c.NetworkMode)
 	}
 	if p.encrypted {
 		key, err := c.pairingKey()

@@ -169,6 +169,56 @@ func TestLegacyPlaybackBindMigration(t *testing.T) {
 	}
 }
 
+func TestUnreadableConfigRequiresExplicitNetworkChoice(t *testing.T) {
+	for _, invalid := range []string{`{"networkMode":`, `{"networkMode":""}`, `{"networkMode":"other"}`, `null`} {
+		t.Run(invalid, func(t *testing.T) {
+			isolateConfig(t)
+			path := configPath()
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+				t.Fatal(err)
+			}
+			a := NewApp()
+			status := a.GetStatus()
+			for _, got := range []string{a.SetAutoStart(false), a.SetVolumeKeys(false), a.SetPeerIP("192.0.2.1"), a.SetVolume(20)} {
+				if got == "" || got != status.NetworkIssue {
+					t.Errorf("unrelated setter did not refuse the write: %q", got)
+				}
+			}
+			if got := a.Start(); got == "" || got != status.NetworkIssue || status.NetworkMode != modeRequired || a.active {
+				t.Errorf("Start returned %q in mode %q with status %q", got, status.NetworkMode, status.NetworkIssue)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != invalid {
+				t.Errorf("an unrelated setter changed the unreadable config: %s, %v", data, err)
+			}
+			if got := a.SetNetwork(modeLAN, true); got != "saved" {
+				t.Fatal(got)
+			}
+			entries, err := filepath.Glob(filepath.Join(filepath.Dir(path), "config-unreadable-*", "config.json"))
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("expected one preserved config: %v, %v", entries, err)
+			}
+			if data, err := os.ReadFile(entries[0]); err != nil || string(data) != invalid {
+				t.Fatalf("unreadable config was not preserved: %s, %v", data, err)
+			}
+			next := NewApp().GetConfig()
+			if !next.encrypted() || !next.AutoStart || !next.VolumeKeys || next.PeerIP != "" || next.VolumePct != 100 {
+				t.Fatalf("recovery did not retain defaults and the explicit choice: %+v", next)
+			}
+		})
+	}
+}
+
+func TestInvalidNetworkModeCannotPlanPlainLAN(t *testing.T) {
+	for _, mode := range []string{"", "other"} {
+		if _, err := planLink(Config{NetworkMode: mode, Role: "host"}); err == nil {
+			t.Errorf("planned a link with network mode %q", mode)
+		}
+	}
+}
+
 func TestPairingCode(t *testing.T) {
 	key := [32]byte{0, 1, 2, 3, 19, 255}
 	code := formatPairing(key)

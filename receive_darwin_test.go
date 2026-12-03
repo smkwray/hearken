@@ -205,7 +205,7 @@ func TestSetVolumeSerializesDirectionChange(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 	// The production transition: change direction, stop, start again.
-	restart := app.reconfigureLocked(func(c *Config) { c.Direction = "both" })
+	restart := app.reconfigureLocked(func(c *Config) { c.Direction = "both" }, false)
 	app.setLinkIn(nil) // the Both player (ffmpeg) has no live gain channel
 	app.life.Unlock()
 	if !strings.Contains(restart, "Missing dependencies") {

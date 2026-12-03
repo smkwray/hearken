@@ -157,7 +157,7 @@ func (a *App) saveConfigSoon() {
 	}
 	a.saveTimer = time.AfterFunc(time.Second, func() {
 		a.mu.Lock()
-		a.saveConfig()
+		a.saveConfigLocked(a.cfg, false)
 		a.mu.Unlock()
 	})
 }
@@ -171,7 +171,7 @@ func (a *App) flushConfigSave() {
 	a.linkMu.Unlock()
 	if pending {
 		a.mu.Lock()
-		a.saveConfig()
+		a.saveConfigLocked(a.cfg, false)
 		a.mu.Unlock()
 	}
 }
@@ -467,11 +467,14 @@ func (a *App) SetVolumeKeys(on bool) string {
 	a.life.Lock()
 	defer a.life.Unlock()
 	a.mu.Lock()
-	a.cfg.VolumeKeys = on
-	a.saveConfig()
+	cfg := a.cfg
+	cfg.VolumeKeys = on
+	result := a.saveConfigLocked(cfg, false)
 	a.mu.Unlock()
-	a.reconcileTakeoverLocked()
-	return "saved"
+	if result == "saved" {
+		a.reconcileTakeoverLocked()
+	}
+	return result
 }
 
 // ---- local output mute hold ---------------------------------------------

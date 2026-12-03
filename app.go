@@ -176,6 +176,7 @@ type App struct {
 	holdDone    chan struct{}
 
 	configIssue          string
+	configUnreadable     bool
 	migrationNote        string
 	networkIssues        map[string]string
 	runNetwork           linkPolicy
@@ -501,7 +502,7 @@ func (a *App) GetStatus() Status {
 	remotePct := a.remotePct
 	issue := a.takeoverIssue
 	networkIssue, migrationNote := a.configIssue, a.migrationNote
-	if cfg.NetworkMode == modeRequired && networkIssue == "" {
+	if effectiveMode(cfg) == modeRequired && networkIssue == "" {
 		networkIssue = chooseNetwork
 	}
 	for _, channel := range []string{"start", "host-cap-serve", "host-play-serve", "client-play-dial", "client-cap-dial", "control"} {
@@ -1462,8 +1463,12 @@ func (a *App) SetVolume(pct int) string {
 	// run's context so Stop or a peer change can interrupt the exchange.
 	a.life.Lock()
 	a.mu.Lock()
-	cfg := a.cfg
+	cfg, configIssue, unreadable := a.cfg, a.configIssue, a.configUnreadable
 	a.mu.Unlock()
+	if unreadable {
+		a.life.Unlock()
+		return configIssue
+	}
 	if remoteLinkVolume(cfg) {
 		ctx, peer := a.runContext, a.runPeer
 		a.life.Unlock()
@@ -1479,11 +1484,14 @@ func (a *App) SetVolume(pct int) string {
 	if receiveOnlyMacHost(cfg) {
 		a.adjustLink(cmd)
 		a.mu.Lock()
-		a.saveConfig()
+		result := a.saveConfigLocked(a.cfg, false)
 		a.mu.Unlock()
+		if result != "saved" {
+			return result
+		}
 		return fmt.Sprintf("Link volume %d%%", pct)
 	}
-	return a.reconfigureLocked(func(c *Config) { c.VolumePct = pct })
+	return a.reconfigureLocked(func(c *Config) { c.VolumePct = pct }, false)
 }
 
 func peerName() string {
@@ -1498,10 +1506,10 @@ func (a *App) SetAutoStart(on bool) string {
 		return a.rpcMessage("SetAutoStart", on)
 	}
 	a.mu.Lock()
-	a.cfg.AutoStart = on
-	a.saveConfig()
-	a.mu.Unlock()
-	return "saved"
+	defer a.mu.Unlock()
+	cfg := a.cfg
+	cfg.AutoStart = on
+	return a.saveConfigLocked(cfg, false)
 }
 
 // Toggle starts or stops the bridge.
@@ -1543,22 +1551,27 @@ func (a *App) MarkGlitch() string {
 func (a *App) reconfigure(change func(*Config)) string {
 	a.life.Lock()
 	defer a.life.Unlock()
-	return a.reconfigureLocked(change)
+	return a.reconfigureLocked(change, false)
 }
 
-func (a *App) reconfigureLocked(change func(*Config)) string {
+func (a *App) reconfigureLocked(change func(*Config), networkChoice bool) string {
 	a.mu.Lock()
+	if a.configUnreadable && !networkChoice {
+		issue := a.configIssue
+		a.mu.Unlock()
+		return issue
+	}
 	cfg := a.cfg
 	change(&cfg)
 	if err := prepareConfig(&cfg); err != nil {
 		a.mu.Unlock()
 		return "Could not prepare network settings: " + err.Error()
 	}
-	if err := writeConfig(configPath(), cfg); err != nil {
+	if result := a.saveConfigLocked(cfg, networkChoice); result != "saved" {
 		a.mu.Unlock()
-		return "Could not save configuration: " + err.Error()
+		return result
 	}
-	a.cfg, a.configIssue, a.migrationNote = cfg, "", ""
+	a.migrationNote = ""
 	delete(a.networkIssues, "start")
 	wasActive := a.active
 	a.mu.Unlock()
