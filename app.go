@@ -220,7 +220,12 @@ func (a *App) autoStart() {
 	logf("daemon startup os=%s home=%s abDir=%s autostart=%v deps=%v", runtime.GOOS, home(), abDir(), cfg.AutoStart, deps)
 	if cfg.AutoStart && len(deps) == 0 {
 		if isHost(cfg) || cfg.PeerIP != "" {
-			go a.Start()
+			// Reserve startup before the tray can request a shutdown.
+			a.life.Lock()
+			go func() {
+				defer a.life.Unlock()
+				logf("event=autostart_result result=%q", a.startLocked())
+			}()
 		}
 	}
 }
@@ -291,7 +296,30 @@ func run(timeout time.Duration, name string, args ...string) (string, error) {
 	c := exec.CommandContext(ctx, name, args...)
 	hideWindow(c) // no console-window flash on Windows
 	out, err := c.CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	return string(out), err
+}
+
+func checkNetworkHelper(helper, want string, args ...string) string {
+	for attempt, timeout := range [...]time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second} {
+		if attempt > 0 {
+			time.Sleep(time.Second)
+		}
+		out, err := run(timeout, helper, args...)
+		if err != nil {
+			logf("event=network_probe_failed helper=%s check=%s attempt=%d timeout=%s error=%v output=%q",
+				filepath.Base(helper), want, attempt+1, timeout, err, out)
+			continue
+		}
+		if strings.TrimSpace(out) == want {
+			return ""
+		}
+		logf("event=network_probe_mismatch helper=%s check=%s output=%q", filepath.Base(helper), want, out)
+		return "Update " + filepath.Base(helper) + " for the selected network mode."
+	}
+	return "Could not run " + filepath.Base(helper) + "'s network check. See hearken.log."
 }
 
 var maxLogBytes int64 = 10 << 20 // rotate hearken.log at 10MB (one .old kept)
@@ -876,14 +904,12 @@ func (a *App) startLocked() string {
 		switch {
 		case path.role == roleHostCapServe && path.ip != "0.0.0.0":
 			capture := filepath.Join(abDir(), "hear-capture")
-			out, err := run(2*time.Second, capture, "--self-test", "--case=network-capture")
-			if err != nil || strings.TrimSpace(out) != "network-capture-v1" {
-				return fail("Update hear-capture for the selected network mode.")
+			if note := checkNetworkHelper(capture, "network-capture-v1", "--self-test", "--case=network-capture"); note != "" {
+				return fail(note)
 			}
 		case path.role == roleClientCapDial && (path.sourceIP != "" || path.relay != nil):
-			out, err := run(2*time.Second, captureExe(), "--self-test", "network-capture")
-			if err != nil || strings.TrimSpace(out) != "network-capture-v1" {
-				return fail("Update capture.exe for the selected network mode.")
+			if note := checkNetworkHelper(captureExe(), "network-capture-v1", "--self-test", "network-capture"); note != "" {
+				return fail(note)
 			}
 		case path.role.plays():
 			protocol, option, helper := "tcp", "", ""
@@ -897,9 +923,8 @@ func (a *App) startLocked() string {
 				protocol, option = "unix", "-timeout "
 			}
 			if helper != "" {
-				out, err := run(2*time.Second, helper, "--self-test", "network-play")
-				if err != nil || strings.TrimSpace(out) != "network-play-v1" {
-					return fail("Update " + filepath.Base(helper) + " for the selected network mode.")
+				if note := checkNetworkHelper(helper, "network-play-v1", "--self-test", "network-play"); note != "" {
+					return fail(note)
 				}
 			}
 			if option != "" {

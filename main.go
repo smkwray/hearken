@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"fmt"
 	"net"
 	"os"
 
@@ -21,13 +22,23 @@ var bindingsMode bool
 //
 //	(no args)  -> headless daemon: owns the bridge + a tray/menubar icon, NO WebView (low RAM).
 //	--window   -> the Wails config window (a thin client to the daemon); frees its WebView on close.
+//	--supervise -> the Windows launcher, which restarts the daemon after abnormal exits.
 func main() {
 	maybeRunAudioHelper()
 	if bindingsMode || (len(os.Args) > 1 && os.Args[1] == "--window") {
 		runWindow()
 		return
 	}
-	runDaemon()
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "--supervise" {
+		err = superviseDaemon()
+	} else {
+		err = runDaemon(len(os.Args) > 1 && os.Args[1] == "--supervised")
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
 
 func runWindow() {

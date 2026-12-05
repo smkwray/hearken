@@ -4,8 +4,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -18,28 +20,57 @@ var menubarGlyph []byte // black elephant silhouette (macOS template — auto li
 //go:embed assets/tray-glyph.ico
 var trayGlyphICO []byte // teal elephant silhouette (Windows taskbar)
 
+// superviseDaemon is the Windows launcher's entry point. The child exits
+// successfully on tray Quit and when a second launch opens Settings.
+func superviseDaemon() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	for delay := minRelaunchWait; ; delay = min(2*delay, maxRelaunchWait) {
+		started := time.Now()
+		cmd := exec.Command(exe, "--supervised")
+		// The daemon sees EOF if Windows ends the launcher. Wait closes the
+		// write end after a normal daemon exit.
+		if _, err := cmd.StdinPipe(); err != nil {
+			return err
+		}
+		cmd.Stderr = os.Stderr
+		err := cmd.Run()
+		if err == nil {
+			return nil
+		}
+		if time.Since(started) >= healthyRun {
+			delay = minRelaunchWait
+		}
+		if dir, pathErr := openPrivatePath(filepath.Dir(configPath()), true, verifyPrivate); pathErr == nil {
+			logf("event=daemon_restart error=%v retry_in=%s", err, delay)
+			dir.Close()
+		}
+		time.Sleep(delay)
+	}
+}
+
 // runDaemon is the default (headless) mode: it owns the bridge, serves a local
 // control API for the window, and shows a tray/menubar icon. No WebView.
-func runDaemon() {
+func runDaemon(supervised bool) error {
 	lock, err := openDaemonLock()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not secure the Hearken daemon lock: %v\n", err)
-		return
+		return fmt.Errorf("secure the Hearken daemon lock: %w", err)
 	}
 	defer lock.Close()
 	acquired, err := acquireDaemonLock(lock)
 	if err != nil {
 		logf("daemon lock: %v", err)
-		return
+		return fmt.Errorf("acquire the Hearken daemon lock: %w", err)
 	}
 	if !acquired {
 		openWindow()
-		return
+		return nil
 	}
 	ln, endpoint, err := listenControl()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not secure the Hearken Settings endpoint: %v\n", err)
-		return
+		return fmt.Errorf("secure the Hearken Settings endpoint: %w", err)
 	}
 	defer ln.Close()
 	defer os.Remove(controlPath())
@@ -47,7 +78,8 @@ func runDaemon() {
 	app.daemonLock = lock
 	go app.serveControl(ln, endpoint.Token)
 	app.autoStart()
-	runTray(app) // blocks on the main thread (required for the menubar)
+	runTray(app, supervised) // blocks on the main thread (required for the menubar)
+	return nil
 }
 
 // dispatch maps an RPC method name + JSON args to the real App method.
@@ -122,7 +154,7 @@ func openWindow() {
 	go cmd.Wait() // reap it; otherwise every closed window leaves a zombie child
 }
 
-func runTray(app *App) {
+func runTray(app *App, supervised bool) {
 	onReady := func() {
 		if runtime.GOOS == "windows" {
 			systray.SetIcon(trayGlyphICO)
@@ -137,16 +169,27 @@ func runTray(app *App) {
 		systray.AddSeparator()
 		mQuit := systray.AddMenuItem("Quit hearken", "Stop the bridge and quit")
 
+		var launcherExited <-chan struct{}
+		if supervised {
+			done := make(chan struct{})
+			launcherExited = done
+			go func() {
+				io.Copy(io.Discard, os.Stdin)
+				close(done)
+			}()
+		}
 		go func() {
 			for {
 				select {
 				case <-mOpen.ClickedCh:
 					openWindow()
+					continue
 				case <-mQuit.ClickedCh:
-					app.Stop()
-					systray.Quit()
-					return
+				case <-launcherExited:
 				}
+				app.Stop()
+				systray.Quit()
+				return
 			}
 		}()
 		go func() {

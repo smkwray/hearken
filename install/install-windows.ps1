@@ -11,10 +11,11 @@ $reg  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\hearken'
 
 if ($Uninstall) {
   Write-Host "== Uninstalling hearken ==" -ForegroundColor Cyan
-  Get-Process hearken -ErrorAction SilentlyContinue | Stop-Process -Force
   if (Get-ScheduledTask -TaskName Hearken -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName Hearken
     Unregister-ScheduledTask -TaskName Hearken -Confirm:$false
   }
+  Get-Process hearken -ErrorAction SilentlyContinue | Stop-Process -Force
   Remove-Item $lnk, $reg -Recurse -Force -ErrorAction SilentlyContinue
   Write-Host "Removed the logon task, Start Menu entry and Apps listing." -ForegroundColor Green
   Write-Host "The repo, hearken.exe and $lib were left in place; delete them by hand if you want them gone."
@@ -46,7 +47,7 @@ if (Get-Command wails -ErrorAction SilentlyContinue) {
 Write-Host "== 3/5  Register logon task (headless daemon + tray icon) ==" -ForegroundColor Cyan
 $exe = "$repo\build\bin\hearken.exe"
 if (Test-Path $exe) {
-  $action    = New-ScheduledTaskAction -Execute $exe
+  $action    = New-ScheduledTaskAction -Execute $exe -Argument '--supervise'
   $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
   $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
   # -Priority 6 = Normal. Task Scheduler defaults to 7, which maps to
@@ -66,6 +67,7 @@ if (Test-Path $exe) {
   # Start Menu shortcut: makes hearken findable in Start / search, and pinnable.
   $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
   $s.TargetPath       = $exe
+  $s.Arguments        = '--supervise'
   $s.WorkingDirectory = Split-Path -Parent $exe
   $s.Description      = 'Low-latency system-audio bridge between two computers'
   $s.Save()
