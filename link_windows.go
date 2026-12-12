@@ -133,7 +133,9 @@ func setLoopBuffers(fd uintptr) error {
 	if err := windows.SetsockoptInt(h, windows.SOL_SOCKET, windows.SO_RCVBUF, loopBuffer); err != nil {
 		return err
 	}
-	return windows.SetsockoptInt(h, windows.SOL_SOCKET, windows.SO_SNDBUF, loopBuffer)
+	// Winsock can complete another full PCM write into its send buffer
+	// while the local player is stalled. Leave buffering to the receiver.
+	return windows.SetsockoptInt(h, windows.SOL_SOCKET, windows.SO_SNDBUF, 0)
 }
 
 func effectiveReceiveBuffer(fd uintptr) (int, error) {

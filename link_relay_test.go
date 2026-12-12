@@ -458,8 +458,20 @@ func TestRelayBackpressureFromStalledPlayer(t *testing.T) {
 	if local.Addr().Network() == "unix" {
 		r.localSocket = local.Addr().String()
 	}
-	peer := testDial(t, public.Addr(), 8*1024)
-	accepted := testAccept(t, public)
+	var peer, accepted *net.TCPConn
+	var player net.Conn
+	if r.supported(runtime.GOOS) {
+		peer = testDial(t, public.Addr(), 8*1024)
+		accepted = testAccept(t, public)
+	} else {
+		// On Windows the player dials the relay, which in turn dials the host.
+		r.role, r.target = roleClientPlayDial, public.Addr().String()
+		player = testDial(t, local.Addr(), loopBuffer)
+		if err := tuneLoop(player); err != nil {
+			t.Fatal(err)
+		}
+		accepted = testAccept(t, local.(*net.TCPListener))
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan relayStats, 1)
@@ -467,11 +479,19 @@ func TestRelayBackpressureFromStalledPlayer(t *testing.T) {
 		s, _ := r.connect(ctx, accepted, func(bool) {})
 		done <- s
 	}()
-	sender, err := confirmLink(peer, p.key, false, "talk", time.Second)
+	if !r.host() {
+		peer = testAccept(t, public)
+		if err := peer.SetWriteBuffer(8 * 1024); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sender, err := confirmLink(peer, p.key, false, r.channel(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	player := acceptPlayback(t, local)
+	if r.host() {
+		player = acceptPlayback(t, local)
+	}
 	// The playback socket stays open without reading. Any stall must reach
 	// this public writer while the relay waits on the local socket.
 	sender.SetWriteDeadline(time.Now().Add(450 * time.Millisecond))

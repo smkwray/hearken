@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -126,7 +127,8 @@ func TestChildLogRotationKeepsHistoryWithTwoLegs(t *testing.T) {
 }
 
 // logf rotates hearken.log by path while children hold the shared handle. The
-// next child line must go to the new hearken.log, not keep growing .old.
+// next child line must go to a fresh log, even if the open handle blocked
+// the first attempt and the child has to complete the rotation itself.
 func TestChildLogReopensAfterExternalRotate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hearken.log")
 	a := &App{bridgeStart: time.Now()}
@@ -135,16 +137,30 @@ func TestChildLogReopensAfterExternalRotate(t *testing.T) {
 	}
 	defer a.closeChildLog()
 	a.writeChildLine(a.bridgeStart, roleClientPlayDial, 1, 1, "s", "stderr", "before")
-	if err := os.Rename(path, path+".old"); err != nil {
+	if err := os.WriteFile(path+".old", []byte("previous"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	old := maxLogBytes
+	t.Cleanup(func() { maxLogBytes = old })
+	maxLogBytes = 1
+	rotateLog(path)
+	if runtime.GOOS == "windows" {
+		if b, err := os.ReadFile(path + ".old"); err != nil || string(b) != "previous" {
+			t.Fatalf("blocked rotation lost the previous log: %q, %v", b, err)
+		}
+	} else {
+		maxLogBytes = old // require detection of the rename independent of size
+	}
 	a.writeChildLine(a.bridgeStart, roleClientPlayDial, 1, 1, "s", "stderr", "after")
-	ob, _ := os.ReadFile(path + ".old")
+	ob, err := os.ReadFile(path + ".old")
+	if err != nil {
+		t.Fatal(err)
+	}
 	nb, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(ob), "after") || !strings.Contains(string(nb), "after") {
+	if !strings.Contains(string(ob), "before") || strings.Contains(string(ob), "after") || !strings.Contains(string(nb), "after") {
 		t.Fatalf("post-rotate line went to .old:\n.old=%s\nlog=%s", ob, nb)
 	}
 }

@@ -486,8 +486,15 @@ func TestTakeoverLifecycle(t *testing.T) {
 	a.cfg.VolumeKeys = false
 
 	enabled := hook.enabled
-	go a.SetVolumeKeys(true) // pauses inside the enabling call
-	<-enabled
+	result := make(chan string, 1)
+	go func() { result <- a.SetVolumeKeys(true) }()
+	select {
+	case <-enabled: // paused inside the enabling call
+	case r := <-result:
+		t.Fatalf("SetVolumeKeys returned before installing the hook: %s", r)
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetVolumeKeys did not reach the hook")
+	}
 	stopped := make(chan struct{})
 	go func() { a.Stop(); close(stopped) }()
 	select {
@@ -496,7 +503,11 @@ func TestTakeoverLifecycle(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(hook.release)
-	<-stopped
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not finish after the hook was released")
+	}
 	if hook.isOn() || a.holdStop != nil {
 		t.Fatalf("takeover outlived Stop: hook=%t hold=%t", hook.isOn(), a.holdStop != nil)
 	}

@@ -329,7 +329,8 @@ var maxLogBytes int64 = 10 << 20 // rotate hearken.log at 10MB (one .old kept)
 // file, which is why all children share one handle (childLog).
 func rotateLog(path string) {
 	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogBytes {
-		os.Remove(path + ".old")
+		// Rename replaces the previous segment. Keep it intact if an open
+		// Windows handle prevents rotation until the next child write.
 		os.Rename(path, path+".old")
 	}
 }
