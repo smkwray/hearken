@@ -34,7 +34,10 @@ final class AtomicCounter {
     }
 }
 
+// The first caller owns the exit status and final message; later callers wait.
+let finishing = NSLock()
 func finish(_ message: String, status: Int32 = 1) -> Never {
+    finishing.lock()
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(status)
 }
@@ -200,8 +203,8 @@ func acceptPlayer() -> Int32 {
     return peer
 }
 
-func readPCM(_ fd: Int32, into samples: inout [Int16]) -> (Int, String?) {
-    var filled = 0
+func readPCM(_ fd: Int32, into samples: inout [Int16], from start: Int = 0) -> (Int, String?) {
+    var filled = start
     let count = samples.count * MemoryLayout<Int16>.size
     let reason = samples.withUnsafeMutableBytes { raw -> String? in
         while filled < count {
@@ -253,48 +256,125 @@ Thread.detachNewThread {
         }
     }
 }
-let engine = AVAudioEngine()
-let format = AVAudioFormat(standardFormatWithSampleRate: Double(Playout.rate), channels: 2)!
-let source = AVAudioSourceNode(format: format) { _, _, count, output in
-    let buffers = UnsafeMutableAudioBufferListPointer(output)
-    guard buffers.count == 2,
-          let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
-          let right = buffers[1].mData?.assumingMemoryBound(to: Float.self) else {
-        return kAudio_ParamError
-    }
-    playout.render(Int(count), left: left, right: right)
-    let target = Float(liveGain.load()) / 1_000_000
-    let from = renderGain
-    if from != 1 || target != 1 {
-        let n = Int(count)
-        for i in 0..<n {
-            let g = from + (target - from) * Float(i + 1) / Float(n)
-            left[i] *= g
-            right[i] *= g
-        }
-    }
-    renderGain = target
-    var peak: Float = 0
-    for i in 0..<Int(count) { peak = max(peak, abs(left[i]), abs(right[i])) }
-    outPeak.raise(Int(peak * 1_000_000))
-    return noErr
+// Open the output only once a sender has connected and sent audio. A running
+// output keeps the Mac awake (Core Audio holds an idle-sleep assertion for it),
+// so an idle receiver must not hold one, and a port probe that connects and
+// closes must not open it.
+let peer = acceptPlayer()
+var firstByte: UInt8 = 0
+while true {
+    let n = recv(peer, &firstByte, 1, MSG_PEEK)
+    if n > 0 { break }
+    if n < 0 && errno == EINTR { continue }
+    if n == 0 { finish("peer closed before audio", status: 0) }
+    finish("\(String(cString: strerror(errno))) before audio")
 }
-engine.attach(source)
-engine.connect(source, to: engine.mainMixerNode, format: format)
-let observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
-                                                      object: engine, queue: nil) { _ in
-    finish("output configuration changed; reopening")
-}
-do { try engine.start() } catch { finish("output start: \(error)") }
+let startupBegan = DispatchTime.now().uptimeNanoseconds
 
-// Hold off the sender until the device clock is running. Bluetooth startup can
-// take seconds, which would otherwise leave stale audio in the TCP receive queue.
-let ready = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-while playout.rendered.load() == 0 {
-    guard DispatchTime.now().uptimeNanoseconds < ready else { finish("output did not start rendering") }
+// Build and start the output on its own thread: both can block while a Bluetooth
+// output wakes, and the socket must keep draining meanwhile so the sender never
+// backs up. The thread then keeps the engine alive for the life of the process.
+let outputStarted = AtomicCounter()
+let outputLatencyUs = AtomicCounter()
+Thread.detachNewThread {
+    let engine = AVAudioEngine()
+    let format = AVAudioFormat(standardFormatWithSampleRate: Double(Playout.rate), channels: 2)!
+    let source = AVAudioSourceNode(format: format) { _, _, count, output in
+        let buffers = UnsafeMutableAudioBufferListPointer(output)
+        guard buffers.count == 2,
+              let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+              let right = buffers[1].mData?.assumingMemoryBound(to: Float.self) else {
+            return kAudio_ParamError
+        }
+        playout.render(Int(count), left: left, right: right)
+        let target = Float(liveGain.load()) / 1_000_000
+        let from = renderGain
+        if from != 1 || target != 1 {
+            let n = Int(count)
+            for i in 0..<n {
+                let g = from + (target - from) * Float(i + 1) / Float(n)
+                left[i] *= g
+                right[i] *= g
+            }
+        }
+        renderGain = target
+        var peak: Float = 0
+        for i in 0..<Int(count) { peak = max(peak, abs(left[i]), abs(right[i])) }
+        outPeak.raise(Int(peak * 1_000_000))
+        return noErr
+    }
+    engine.attach(source)
+    engine.connect(source, to: engine.mainMixerNode, format: format)
+    let observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                          object: engine, queue: nil) { _ in
+        finish("output configuration changed; reopening")
+    }
+    do { try engine.start() } catch { finish("output start: \(error)") }
+    outputLatencyUs.store(Int(engine.outputNode.presentationLatency * 1_000_000))
+    outputStarted.store(1)
+    withExtendedLifetime((engine, source, observer)) {
+        while true { sleep(3600) }
+    }
+}
+
+// Of the audio that arrives before the device clock runs, keep only the newest
+// playout target: a slow start must not become standing latency. Older audio is
+// discarded and counted.
+let keepBytes = Playout.rate * targetMs / 1000 * 4
+var held = [UInt8]()
+held.reserveCapacity(keepBytes + 65_536)
+var startupDiscardedBytes = 0
+var scratch = [UInt8](repeating: 0, count: 65_536)
+// Read what is queued without blocking. Bounded per call so a flooding sender
+// cannot hold off the startup deadline.
+func holdPending() -> String? {
+    for _ in 0..<64 {
+        let n = scratch.withUnsafeMutableBytes { recv(peer, $0.baseAddress!, $0.count, MSG_DONTWAIT) }
+        if n > 0 {
+            held.append(contentsOf: scratch[0..<n])
+            // Trim whole frames only, so held stays frame-aligned and a partial
+            // final frame never costs a complete one below the playout target.
+            let excess = held.count - held.count % 4 - keepBytes
+            if excess > 0 {
+                held.removeFirst(excess)
+                startupDiscardedBytes += excess
+            }
+            continue
+        }
+        if n == 0 { return "peer closed" }
+        if errno == EINTR { continue }
+        return errno == EAGAIN || errno == EWOULDBLOCK ? nil : String(cString: strerror(errno))
+    }
+    return nil
+}
+func startupCounts() -> String {
+    "startup_ms=\((DispatchTime.now().uptimeNanoseconds - startupBegan) / 1_000_000) "
+        + "startup_kept_frames=\(held.count / 4) startup_discarded_frames=\(startupDiscardedBytes / 4)"
+}
+// A clean close during startup still plays what was held; any other end fails.
+var startupEnd: String? = nil
+func checkStartup() {
+    if startupEnd == nil { startupEnd = holdPending() }
+    if let end = startupEnd, end != "peer closed" {
+        finish("\(end) during output start; \(startupCounts()) trailing_bytes=\(held.count % 4)")
+    }
+}
+let ready = startupBegan + 10_000_000_000
+while outputStarted.load() == 0 || playout.rendered.load() == 0 {
+    checkStartup()
+    guard DispatchTime.now().uptimeNanoseconds < ready else { finish("output did not start rendering; \(startupCounts())") }
     usleep(5_000)
 }
-let peer = acceptPlayer()
+checkStartup()
+// Whole frames go to the queue; a partial final frame carries into the first read.
+let carried = held.count % 4
+if held.count >= 4 {
+    var startSamples = [Int16](repeating: 0, count: (held.count - carried) / 2)
+    startSamples.withUnsafeMutableBytes { $0.copyBytes(from: held[..<(held.count - carried)]) }
+    guard playout.append(startSamples, frames: startSamples.count / 2) else { finish("startup audio exceeded the playout queue") }
+}
+samples.withUnsafeMutableBytes { $0.copyBytes(from: held[(held.count - carried)...]) }
+FileHandle.standardError.write(Data("output started \(startupCounts())\n".utf8))
 
 // Device callbacks only copy/fade. All socket reads, telemetry, and backpressure
 // run here. The audio callback only reads from the bounded PCM queue.
@@ -315,9 +395,30 @@ func report() {
     maxGapMs = 0
 }
 
+func endStream(_ reason: String, trailing: Int) -> Never {
+    if reason == "peer closed" {
+        playout.closed.add(1)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        let written = playout.written.load()
+        while playout.consumed.load() < written {
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { finish("output drain timed out") }
+            usleep(2_000)
+        }
+        if written > 0 {
+            let drain = min(0.5, max(0.05, Double(outputLatencyUs.load()) / 1_000_000 + 0.05))
+            usleep(useconds_t(drain * 1_000_000))
+        }
+    }
+    report()
+    finish("\(reason); trailing_bytes=\(trailing)", status: reason == "peer closed" && trailing == 0 ? 0 : 1)
+}
+
+if let end = startupEnd { endStream(end, trailing: carried) }
+var carry = carried
 while true {
     let readStart = DispatchTime.now().uptimeNanoseconds
-    let (filled, end) = readPCM(peer, into: &samples)
+    let (filled, end) = readPCM(peer, into: &samples, from: carry)
+    carry = 0
     let now = DispatchTime.now().uptimeNanoseconds
     maxGapMs = max(maxGapMs, Int((now - readStart) / 1_000_000))
     if filled >= 4 {
@@ -331,21 +432,5 @@ while true {
         report()
         nextReport = now + UInt64(reportMs) * 1_000_000
     }
-    if let reason = end {
-        if reason == "peer closed" {
-            playout.closed.add(1)
-            let deadline = now + 2_000_000_000
-            let written = playout.written.load()
-            while playout.consumed.load() < written {
-                guard DispatchTime.now().uptimeNanoseconds < deadline else { finish("output drain timed out") }
-                usleep(2_000)
-            }
-            if written > 0 {
-                let drain = min(0.5, max(0.05, engine.outputNode.presentationLatency + 0.05))
-                usleep(useconds_t(drain * 1_000_000))
-            }
-        }
-        report()
-        finish("\(reason); trailing_bytes=\(filled % 4)", status: reason == "peer closed" && filled % 4 == 0 ? 0 : 1)
-    }
+    if let reason = end { endStream(reason, trailing: filled % 4) }
 }
