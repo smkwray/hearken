@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1
 
 This builds `hearken.exe` and its audio helpers, registers a logon task, and adds Start menu and Installed apps entries. Running it with `-Uninstall` removes the task and entries.
 
-The prebuilt apps on the [Releases](https://github.com/smkwray/hearken/releases) page are older than this code and do not have the Network setting. To use one, put it in `build/bin/` before running the install script. The macOS download is not notarized, so right-click it and choose **Open** the first time.
+Without Go, Node and Wails, you can use a prebuilt app from the [Releases](https://github.com/smkwray/hearken/releases) page: put `hearken.app` or `hearken.exe` in `build/bin/` before running the install script, which still sets up everything else. Use the same release on both computers. The macOS download is not notarized, so right-click it and choose **Open** the first time.
 
 ## Use
 
